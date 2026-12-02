@@ -22,7 +22,7 @@ Se o comando `py` não existir, tente `python twitch_chat.py`.
 Exemplo do que preencher:
 
 ```text
-Link da live ou nome do canal: https://www.twitch.tv/tealzlol
+Link da live ou nome do canal: https://www.twitch.tv/{canal}
 Mensagem: Olá, pessoal!
 Intervalo em segundos (mínimo 40; aceita decimais, como 40,5) [60]: 120
 Quantidade de envios (0 = até você parar) [10]: 5
