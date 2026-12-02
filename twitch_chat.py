@@ -1,0 +1,485 @@
+"""Envia mensagens pelo chat oficial da Twitch. Python 3.10+, sem dependências."""
+
+import json
+import math
+import os
+import re
+import sys
+import time
+import unicodedata
+import webbrowser
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+AUTH = "https://id.twitch.tv/oauth2/"
+API = "https://api.twitch.tv/helix/"
+SCOPE = "user:write:chat"
+CONFIG_PATH = Path(__file__).resolve().with_name("config.json")
+MIN_INTERVAL = 40
+MAX_WAIT_SLICE = 60
+MAX_RESPONSE_BYTES = 65536
+INVALID_RESPONSE = "Resposta inválida da Twitch. O programa parou."
+DROP_REASONS = {
+    "msg_duplicate": "mensagem repetida",
+    "user_banned": "conta banida do canal",
+    "user_warned": "há um aviso de moderação pendente",
+    "user_timed_out": "conta em timeout",
+    "emote_only_mode": "canal aceita somente emotes",
+    "slow_mode": "intervalo menor que o modo lento do canal",
+    "followers_only_mode": "chat restrito a seguidores",
+    "subs_only_mode": "chat restrito a inscritos",
+    "unique_mode": "mensagem não atende ao modo de mensagens únicas",
+    "verified_account": "o canal exige uma conta verificada",
+    "channel_settings": "mensagem incompatível com as regras do chat",
+    "automod_held": "mensagem retida pelo AutoMod",
+    "msg_rejected": "mensagem rejeitada",
+    "msg_bad_characters": "caracteres recusados pela Twitch",
+    "banned_email_alias": "e-mail da conta bloqueado no canal",
+    "banned_phone_alias": "telefone da conta bloqueado no canal",
+    "verified_phone_number": "o canal exige telefone verificado",
+    "channel_suspended": "canal indisponível ou suspenso",
+}
+
+
+def has_control_characters(value):
+    return any(unicodedata.category(char) in {"Cc", "Zl", "Zp"} for char in value)
+
+
+def safe_terminal(value):
+    return "".join(
+        char if unicodedata.category(char) not in {"Cc", "Zl", "Zp"} else "?"
+        for char in str(value)
+    )
+
+
+def response_object(payload):
+    if not isinstance(payload, dict):
+        raise RuntimeError(INVALID_RESPONSE)
+    return payload
+
+
+def response_text(payload, key):
+    value = response_object(payload).get(key)
+    if not isinstance(value, str) or not value.strip() or has_control_characters(value):
+        raise RuntimeError(INVALID_RESPONSE)
+    return value
+
+
+def response_seconds(payload, key, default=None):
+    value = response_object(payload).get(key, default)
+    try:
+        valid = type(value) in {int, float} and math.isfinite(value) and value > 0
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise RuntimeError(INVALID_RESPONSE)
+    return value
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # HTTPError devolve a resposta ao chamador, que a fecha sem seguir Location.
+        raise HTTPError(req.full_url, code, "Redirecionamento HTTP bloqueado.", headers, fp)
+
+
+HTTP_CLIENT = build_opener(RejectRedirects())
+
+
+def validate_api_url(url):
+    try:
+        parsed = urlsplit(url)
+        allowed_path = {
+            "id.twitch.tv": "/oauth2/",
+            "api.twitch.tv": "/helix/",
+        }.get(parsed.hostname)
+        valid = (
+            not has_control_characters(url)
+            and not any(char.isspace() for char in url)
+            and parsed.scheme == "https"
+            and parsed.username is None and parsed.password is None
+            and parsed.port in {None, 443}
+            and allowed_path is not None
+            and parsed.path.startswith(allowed_path)
+        )
+    except (ValueError, TypeError):
+        valid = False
+    if not valid:
+        raise RuntimeError("Destino HTTP não autorizado. O programa parou.")
+
+
+def read_response(response):
+    data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise RuntimeError(INVALID_RESPONSE)
+    try:
+        return response_object(json.loads(data))
+    except (ValueError, UnicodeError, RecursionError):
+        raise RuntimeError(INVALID_RESPONSE) from None
+
+
+class TwitchError(RuntimeError):
+    def __init__(self, status, message):
+        self.status = status
+        self.message = message
+        super().__init__(f"Twitch HTTP {status}: {safe_terminal(message)}")
+
+
+def request_json(url, *, headers=None, form=None, body=None):
+    validate_api_url(url)
+    headers = dict(headers or {})
+    data = None
+    if form is not None:
+        data = urlencode(form).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    try:
+        with HTTP_CLIENT.open(Request(url, data=data, headers=headers), timeout=20) as response:
+            return read_response(response)
+    except HTTPError as exc:
+        with exc:
+            if 300 <= exc.code < 400:
+                raise RuntimeError("Redirecionamento HTTP bloqueado. O programa parou.") from None
+            message = "Requisição recusada."
+            try:
+                payload = read_response(exc)
+                # Só estes códigos são necessários ao fluxo de autorização. Nunca
+                # exiba corpos de erro remotos, que podem conter credenciais.
+                for key in ("message", "error_description", "error"):
+                    candidate = payload.get(key)
+                    if isinstance(candidate, str) and candidate in {"authorization_pending", "slow_down"}:
+                        message = candidate
+                        break
+            except (RuntimeError, OSError, HTTPException):
+                pass
+        raise TwitchError(exc.code, message or "Requisição recusada.") from None
+    except (URLError, TimeoutError, OSError, HTTPException):
+        raise RuntimeError(
+            "Falha de conexão. O programa parou; um envio com resposta perdida pode ter chegado ao chat."
+        ) from None
+
+
+def parse_channel(value):
+    value = value.strip()
+    if not value:
+        raise ValueError("Informe o link da live ou o nome do canal.")
+    if "/" in value or ":" in value:
+        parsed = urlsplit(value if "://" in value else "https://" + value)
+        if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() not in {
+            "twitch.tv", "www.twitch.tv", "m.twitch.tv"
+        }:
+            raise ValueError("Use um link de canal da Twitch, como https://www.twitch.tv/tealzlol.")
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) != 1:
+            raise ValueError("Use o link do canal, sem /videos, /clip ou outras páginas.")
+        value = parts[0]
+    value = value.removeprefix("#").removeprefix("@").lower()
+    if not re.fullmatch(r"[a-z0-9_]{1,25}", value):
+        raise ValueError("Nome de canal inválido.")
+    return value
+
+
+def validate_message(message):
+    if not isinstance(message, str) or not message.strip() or len(message) > 500:
+        raise ValueError("A mensagem precisa ter entre 1 e 500 caracteres, em uma linha.")
+    if has_control_characters(message):
+        raise ValueError("A mensagem não pode conter quebras de linha ou caracteres de controle.")
+    return message
+
+
+def validate_activation_uri(value):
+    try:
+        parsed = urlsplit(value)
+        valid = (
+            isinstance(value, str) and not has_control_characters(value)
+            and not any(char.isspace() for char in value)
+            and parsed.scheme == "https"
+            and parsed.hostname in {"twitch.tv", "www.twitch.tv"}
+            and parsed.path == "/activate"
+            and parsed.username is None and parsed.password is None
+            and parsed.port in {None, 443}
+        )
+    except (TypeError, ValueError, AttributeError):
+        valid = False
+    if not valid:
+        raise RuntimeError("Endereço de ativação inválido. O programa parou.")
+    return value
+
+
+def wait_until(deadline, session=None):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(MAX_WAIT_SLICE, remaining))
+        if session is not None:
+            session.ensure_session()
+
+
+class TwitchSession:
+    def __init__(self, client_id):
+        self.client_id = client_id
+        self.token = None
+        self.refresh_token = None
+        self.expires_at = 0
+        self.validate_at = 0
+        self.user_id = None
+        self.login = None
+
+    def accept_tokens(self, payload):
+        try:
+            token = response_text(payload, "access_token")
+            refresh_token = response_text(payload, "refresh_token")
+            expires_in = response_seconds(payload, "expires_in")
+            self.token = token
+            self.refresh_token = refresh_token
+            self.expires_at = time.monotonic() + expires_in
+            self.validate_token()
+        except RuntimeError:
+            self.clear()
+            raise
+
+    def clear(self):
+        self.token = self.refresh_token = self.user_id = self.login = None
+        self.expires_at = self.validate_at = 0
+
+    def validate_token(self):
+        try:
+            if not self.token:
+                raise RuntimeError("Sessão não autorizada. Execute o programa novamente.")
+            info = response_object(request_json(AUTH + "validate", headers={"Authorization": "OAuth " + self.token}))
+            scopes = info.get("scopes")
+            if (info.get("client_id") != self.client_id or not isinstance(scopes, list)
+                    or SCOPE not in scopes):
+                raise RuntimeError("Autorização inválida: é necessária a permissão user:write:chat.")
+            user_id = response_text(info, "user_id")
+            if self.user_id is not None and self.user_id != user_id:
+                raise RuntimeError("A conta autorizada não corresponde à sessão.")
+            login = response_text(info, "login")
+            if not re.fullmatch(r"[a-zA-Z0-9_]{1,25}", login):
+                raise RuntimeError(INVALID_RESPONSE)
+            expires_in = response_seconds(info, "expires_in")
+            self.user_id = user_id
+            self.login = safe_terminal(login)
+            self.expires_at = time.monotonic() + expires_in
+            self.validate_at = time.monotonic() + 3500
+        except RuntimeError:
+            self.clear()
+            raise
+
+    def login_browser(self):
+        device = request_json(AUTH + "device", form={"client_id": self.client_id, "scopes": SCOPE})
+        verification_uri = validate_activation_uri(response_text(device, "verification_uri"))
+        user_code = response_text(device, "user_code")
+        device_code = response_text(device, "device_code")
+        expires_in = response_seconds(device, "expires_in")
+        interval = max(1, response_seconds(device, "interval", 5))
+        deadline = time.monotonic() + expires_in
+        print("\nAutorize a conta que enviará as mensagens no navegador.")
+        print(f"Endereço: {safe_terminal(verification_uri)}\nCódigo: {safe_terminal(user_code)}")
+        try:
+            webbrowser.open(verification_uri)
+        except webbrowser.Error:
+            pass
+        while time.monotonic() < deadline:
+            wait_until(min(deadline, time.monotonic() + interval))
+            if time.monotonic() >= deadline:
+                break
+            try:
+                tokens = request_json(AUTH + "token", form={
+                    "client_id": self.client_id,
+                    "device_code": device_code,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "scopes": SCOPE,
+                })
+            except TwitchError as exc:
+                if exc.status == 400 and exc.message == "authorization_pending":
+                    continue
+                if exc.status in {400, 429} and exc.message == "slow_down":
+                    interval += 5
+                    continue
+                raise
+            self.accept_tokens(tokens)
+            return
+        raise RuntimeError("O código de autorização expirou. Execute o programa novamente.")
+
+    def ensure_session(self):
+        try:
+            if not self.token or not self.refresh_token:
+                raise RuntimeError("Sessão não autorizada. Execute o programa novamente.")
+            if time.monotonic() >= self.expires_at - 60:
+                tokens = request_json(AUTH + "token", form={
+                    "client_id": self.client_id,
+                    "refresh_token": self.refresh_token,
+                    "grant_type": "refresh_token",
+                })
+                self.accept_tokens(tokens)
+            elif time.monotonic() >= self.validate_at:
+                self.validate_token()
+        except RuntimeError:
+            self.clear()
+            raise
+
+    def api(self, path, body=None):
+        self.ensure_session()
+        try:
+            return request_json(API + path, headers={
+                "Authorization": "Bearer " + self.token,
+                "Client-Id": self.client_id,
+            }, body=body)
+        except RuntimeError:
+            self.clear()
+            raise
+
+    def channel_id(self, channel):
+        users = response_object(self.api("users?" + urlencode({"login": channel}))).get("data")
+        if not isinstance(users, list):
+            raise RuntimeError(INVALID_RESPONSE)
+        if not users:
+            raise ValueError(f"O canal {channel!r} não foi encontrado.")
+        if len(users) != 1:
+            raise RuntimeError(INVALID_RESPONSE)
+        return response_text(users[0], "id")
+
+    def send(self, channel_id, message):
+        response = self.api("chat/messages", body={
+            "broadcaster_id": channel_id, "sender_id": self.user_id, "message": message,
+        })
+        results = response_object(response).get("data")
+        if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
+            raise RuntimeError("A Twitch não confirmou o envio. O programa parou.")
+        result = results[0]
+        if result.get("is_sent") is not True:
+            reason = result.get("drop_reason") or {}
+            code = reason.get("code") if isinstance(reason, dict) else None
+            code = code if isinstance(code, str) and code in DROP_REASONS else "sem código conhecido"
+            raise RuntimeError(
+                f"Mensagem recusada ({code}): "
+                f"{DROP_REASONS.get(code, 'verifique as restrições do chat')}. O programa parou."
+            )
+
+
+def ask(label, validator, default=None):
+    while True:
+        suffix = f" [{default}]" if default is not None else ""
+        raw = input(label + suffix + ": ")
+        try:
+            return validator(str(default) if not raw.strip() and default is not None else raw)
+        except ValueError as exc:
+            print(f"Valor inválido: {safe_terminal(exc)}")
+
+
+def integer_at_least(minimum):
+    def validate(raw):
+        number = int(raw)
+        if number < minimum:
+            raise ValueError(f"informe um número inteiro maior ou igual a {minimum}.")
+        return number
+    return validate
+
+
+def validate_interval(seconds):
+    try:
+        valid = type(seconds) in {int, float} and math.isfinite(seconds) and seconds >= MIN_INTERVAL
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError(f"informe um intervalo finito de pelo menos {MIN_INTERVAL} segundos.")
+    return seconds
+
+
+def parse_interval_seconds(raw):
+    seconds = float(raw.strip().replace(",", "."))
+    validate_interval(seconds)
+    return seconds
+
+
+def send_repeated(session, channel_id, message, interval, count):
+    validate_message(message)
+    validate_interval(interval)
+    if type(count) is not int or count < 0:
+        raise ValueError("A quantidade precisa ser um inteiro maior ou igual a zero.")
+    sent = 0
+    while count == 0 or sent < count:
+        if sent == 100:
+            print("Aviso: o próximo envio ultrapassará 100 mensagens nesta execução. Continuando.", flush=True)
+        session.send(channel_id, message)
+        sent += 1
+        print(f"[{time.strftime('%H:%M:%S')}] Mensagem enviada ({sent}).", flush=True)
+        if count and sent >= count:
+            break
+        wait_until(time.monotonic() + interval, session)
+    return sent
+
+
+def load_client_id():
+    client_id = os.environ.get("TWITCH_CLIENT_ID", "").strip()
+    if client_id:
+        return client_id
+    try:
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        client_id = config.get("client_id", "") if isinstance(config, dict) else ""
+        return client_id.strip() if isinstance(client_id, str) else ""
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError):
+        print("Não foi possível ler config.json. Informe o Client ID novamente.")
+        return ""
+
+
+def save_client_id(client_id):
+    try:
+        CONFIG_PATH.write_text(
+            json.dumps({"client_id": client_id}, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError:
+        print("Não foi possível salvar o Client ID. Você poderá continuar nesta execução.")
+    else:
+        print("Client ID salvo em config.json para as próximas execuções.")
+
+
+def main():
+    print("Twitch — envio programado de mensagens\n")
+    channel = ask("Link da live ou nome do canal", parse_channel)
+    message = ask("Mensagem", validate_message)
+    interval = ask("Intervalo em segundos (mínimo 40; aceita decimais, como 40,5)", parse_interval_seconds, 60)
+    count = ask("Quantidade de envios (0 = até você parar)", integer_at_least(0), 10)
+    client_id = load_client_id()
+    should_save_client_id = not client_id
+    if not client_id:
+        print("\nCopie o Client ID de um aplicativo Público criado em https://dev.twitch.tv/console/apps")
+        client_id = ask("Client ID", lambda value: value.strip() or missing_client_id())
+    session = TwitchSession(client_id)
+    session.login_browser()
+    if should_save_client_id:
+        save_client_id(client_id)
+    channel_id = session.channel_id(channel)
+    print(f"\nConta: {safe_terminal(session.login)}\nCanal: https://www.twitch.tv/{channel}")
+    print(f"Mensagem: {message}\nIntervalo: {interval:g} s | Envios: {count or 'sem limite'}")
+    print("Aviso Shared Chat: a Twitch pode distribuir a mensagem a todos os canais da sessão compartilhada.")
+    if count == 0 or count > 100:
+        print("Aviso: esta execução poderá ultrapassar 100 mensagens. Não haverá parada automática por volume.")
+    if input("Confirmar o início dos envios? [s/N]: ").strip().lower() != "s":
+        print("Envios cancelados. Nenhuma mensagem foi enviada.")
+        return
+    print("Iniciando agora. Para interromper, pressione Ctrl+C.\n")
+    send_repeated(session, channel_id, message, interval, count)
+    print("Envios concluídos.")
+
+
+def missing_client_id():
+    raise ValueError("informe o Client ID do aplicativo.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print("\nPrograma interrompido.")
+    except (RuntimeError, ValueError, KeyError) as exc:
+        print(f"\nErro: {safe_terminal(exc)}", file=sys.stderr)
+        sys.exit(1)
