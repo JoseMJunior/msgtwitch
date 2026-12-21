@@ -10,6 +10,10 @@ htmlcov/
 # Configuração e segredos locais
 /config.json
 /config.json.*
+/twitch-auth.dat
+/twitch-auth.dat.*
+/.twitch-instance.lock
+/twitch-log-????-??-??.md
 .env
 .env.*
 !.env.example

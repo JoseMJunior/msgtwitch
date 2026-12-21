@@ -1,3 +1,9 @@
 {
-  "client_id": "SEU_CLIENT_ID"
+  "client_id": "SEU_CLIENT_ID",
+  "channel": "",
+  "message": "",
+  "minimum_seconds": 60,
+  "extra_seconds": 900,
+  "pause_seconds": 3600,
+  "count": 10
 }

@@ -214,12 +214,23 @@ def validate_activation_uri(value):
     return value
 
 
-def wait_until(deadline, session=None):
+class Cancelled(RuntimeError):
+    pass
+
+
+def wait_until(deadline, session=None, *, stop_event=None, tick=None):
     while True:
+        if stop_event is not None and stop_event.is_set():
+            raise Cancelled('Operação interrompida.')
+        if tick is not None:
+            tick()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
-        time.sleep(min(MAX_WAIT_SLICE, remaining))
+        if stop_event is None:
+            time.sleep(min(MAX_WAIT_SLICE, remaining))
+        elif stop_event.wait(min(1, remaining)):
+            raise Cancelled('Operação interrompida.')
         if session is not None:
             session.ensure_session()
 
@@ -275,7 +286,7 @@ class TwitchSession:
             self.clear()
             raise
 
-    def login_browser(self):
+    def login_browser(self, *, on_code=None, stop_event=None, tick=None):
         device = request_json(AUTH + "device", form={"client_id": self.client_id, "scopes": SCOPE})
         verification_uri = validate_activation_uri(response_text(device, "verification_uri"))
         user_code = response_text(device, "user_code")
@@ -283,14 +294,17 @@ class TwitchSession:
         expires_in = response_seconds(device, "expires_in")
         interval = max(1, response_seconds(device, "interval", 5))
         deadline = time.monotonic() + expires_in
-        print("\nAutorize a conta que enviará as mensagens no navegador.")
-        print(f"Endereço: {safe_terminal(verification_uri)}\nCódigo: {safe_terminal(user_code)}")
+        if on_code is None:
+            print("\nAutorize a conta que enviará as mensagens no navegador.")
+            print(f"Endereço: {safe_terminal(verification_uri)}\nCódigo: {safe_terminal(user_code)}")
+        else:
+            on_code(verification_uri, user_code)
         try:
             webbrowser.open(verification_uri)
         except webbrowser.Error:
             pass
         while time.monotonic() < deadline:
-            wait_until(min(deadline, time.monotonic() + interval))
+            wait_until(min(deadline, time.monotonic() + interval), stop_event=stop_event, tick=tick)
             if time.monotonic() >= deadline:
                 break
             try:
@@ -402,25 +416,79 @@ def parse_interval_seconds(raw):
     return seconds
 
 
-def send_repeated(session, channel_id, message, interval, count):
+def send_repeated(session, channel_id, message, interval, count, *, extra=RANDOM_WINDOW,
+                  pause=BATCH_PAUSE, pause_settings=None,
+                  stop_event=None, tick=None, settings=None, on_event=None):
     validate_message(message)
     validate_interval(interval)
+    validate_extra(extra, interval)
+    validate_pause(pause)
     if type(count) is not int or count < 0:
         raise ValueError("A quantidade precisa ser um inteiro maior ou igual a zero.")
     sent = 0
+    def event(kind, description, **data):
+        if on_event is not None:
+            on_event(kind, description, **data)
+
+    def wait(seconds, state):
+        deadline = time.monotonic() + seconds
+        event('state', state, deadline=deadline)
+        wait_until(deadline, session, stop_event=stop_event, tick=tick)
+
     while count == 0 or sent < count:
+        if stop_event is not None and stop_event.is_set():
+            raise Cancelled('Operação interrompida.')
+        if tick is not None:
+            tick()
         if sent and sent % BATCH_SIZE == 0:
-            print("Pausa de 1 hora após 3 envios.", flush=True)
-            wait_until(time.monotonic() + BATCH_PAUSE, session)
-        delay = random.uniform(interval, interval + RANDOM_WINDOW)
+            if pause_settings is not None:
+                pause = validate_pause(pause_settings())
+            if pause:
+                description = ('Pausa de 1 hora após 3 envios.' if pause == 3600
+                               else f'Pausa de {pause / 60:g} min após 3 envios.')
+                print(description, flush=True)
+                event('pause', description, seconds=pause)
+                wait(pause, 'Em pausa')
+        if settings is not None:
+            message, interval, extra = settings()
+        delay = random.uniform(interval, interval + extra)
         print(f"Aguardando {delay / 60:.2f} min para o próximo envio.", flush=True)
-        wait_until(time.monotonic() + delay, session)
+        event('wait', f'Espera sorteada: {delay / 60:.2f} min.', seconds=delay)
+        wait(delay, 'Aguardando')
+        if stop_event is not None and stop_event.is_set():
+            raise Cancelled('Operação interrompida.')
+        if settings is not None:
+            message, _, _ = settings()
         if sent == 100:
             print("Aviso: o próximo envio ultrapassará 100 mensagens nesta execução. Continuando.", flush=True)
+            event('warning', 'O próximo envio ultrapassará 100 mensagens nesta execução.')
+        event('state', 'Enviando', deadline=None)
         session.send(channel_id, message)
         sent += 1
+        event('sent', f'Mensagem enviada ({sent}).', message=message, number=sent)
         print(f"[{time.strftime('%H:%M:%S')}] Mensagem enviada ({sent}).", flush=True)
     return sent
+
+
+def validate_extra(extra, interval):
+    try:
+        valid = (type(extra) in {int, float} and math.isfinite(extra) and extra >= 0
+                 and math.isfinite(interval + extra))
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError('O acréscimo precisa ser finito, maior ou igual a zero e produzir um máximo finito.')
+    return extra
+
+
+def validate_pause(seconds):
+    try:
+        valid = type(seconds) in {int, float} and math.isfinite(seconds) and seconds >= 0
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError('A pausa precisa ser um tempo finito maior ou igual a zero.')
+    return seconds
 
 
 def load_client_id():
@@ -440,16 +508,15 @@ def load_client_id():
 
 def save_client_id(client_id):
     try:
-        CONFIG_PATH.write_text(
-            json.dumps({"client_id": client_id}, indent=2) + "\n", encoding="utf-8"
-        )
-    except OSError:
+        from twitch_storage import SettingsStore
+        SettingsStore(CONFIG_PATH).save({'client_id': client_id})
+    except (OSError, RuntimeError):
         print("Não foi possível salvar o Client ID. Você poderá continuar nesta execução.")
     else:
         print("Client ID salvo em config.json para as próximas execuções.")
 
 
-def main():
+def main(services=None):
     print("Twitch — envio programado de mensagens\n")
     channel = ask("Link da live ou nome do canal", parse_channel)
     message = ask("Mensagem", validate_message)
@@ -460,8 +527,11 @@ def main():
     if not client_id:
         print("\nCopie o Client ID de um aplicativo Público criado em https://dev.twitch.tv/console/apps")
         client_id = ask("Client ID", lambda value: value.strip() or missing_client_id())
-    session = TwitchSession(client_id)
-    session.login_browser()
+    if services is None:
+        session = TwitchSession(client_id)
+        session.login_browser()
+    else:
+        session = services.connect(client_id)
     if should_save_client_id:
         save_client_id(client_id)
     channel_id = session.channel_id(channel)
@@ -477,7 +547,10 @@ def main():
         print("Envios cancelados. Nenhuma mensagem foi enviada.")
         return
     print("Agendamento iniciado. Para interromper, pressione Ctrl+C.\n")
-    send_repeated(session, channel_id, message, interval, count)
+    if services is None:
+        send_repeated(session, channel_id, message, interval, count)
+    else:
+        services.run(session, channel, channel_id, message, interval, count)
     print("Envios concluídos.")
 
 
@@ -487,7 +560,9 @@ def missing_client_id():
 
 if __name__ == "__main__":
     try:
-        main()
+        # Importar o nome canônico evita duas classes TwitchError ao executar como script.
+        from twitch_runtime import run_cli
+        run_cli()
     except (KeyboardInterrupt, EOFError):
         print("\nPrograma interrompido.")
     except (RuntimeError, ValueError, KeyError) as exc:
