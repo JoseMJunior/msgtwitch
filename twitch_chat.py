@@ -5,6 +5,8 @@ import math
 import os
 import random
 import re
+import socket
+import ssl
 import sys
 import time
 import unicodedata
@@ -124,15 +126,89 @@ def read_response(response):
         raise RuntimeError(INVALID_RESPONSE) from None
 
 
-class TwitchError(RuntimeError):
-    def __init__(self, status, message):
+def request_context(url, form=None):
+    parsed = urlsplit(url)
+    endpoint = parsed.hostname + parsed.path
+    operations = {
+        'id.twitch.tv/oauth2/device': 'solicitar código de autorização',
+        'id.twitch.tv/oauth2/token': 'obter autorização',
+        'id.twitch.tv/oauth2/validate': 'validar autorização',
+        'api.twitch.tv/helix/users': 'localizar canal',
+        'api.twitch.tv/helix/chat/messages': 'enviar mensagem',
+    }
+    operation = operations.get(endpoint, 'consultar a Twitch')
+    if endpoint not in operations:
+        endpoint = 'endpoint oficial da Twitch'
+    if endpoint == 'id.twitch.tv/oauth2/token' and form:
+        if form.get('grant_type') == 'refresh_token':
+            operation = 'renovar autorização'
+    return dict(operation=operation, endpoint=endpoint)
+
+
+# Correspondências exatas: respostas desconhecidas nunca são copiadas para logs.
+HTTP_REASONS = {
+    'authorization_pending': ('authorization_pending', 'Autorização ainda pendente.'),
+    'slow_down': ('slow_down', 'A Twitch pediu mais tempo entre consultas de autorização.'),
+    'invalid refresh token': ('invalid_refresh_token', 'O token de renovação foi recusado. Use Conectar / trocar conta para autorizar novamente.'),
+    'invalid access token': ('invalid_access_token', 'O token de acesso foi recusado. Use Conectar / trocar conta para autorizar novamente.'),
+    'invalid oauth token': ('invalid_access_token', 'O token de acesso foi recusado. Use Conectar / trocar conta para autorizar novamente.'),
+    'invalid client': ('invalid_client', 'Aplicativo OAuth inválido. Confira o Client ID e o tipo Público no console da Twitch.'),
+    'invalid client id': ('invalid_client', 'Client ID inválido. Confira o aplicativo no console da Twitch.'),
+    'invalid client secret': ('invalid_client_secret', 'Configuração OAuth recusada. Este programa requer um aplicativo do tipo Público.'),
+    'missing client secret': ('missing_client_secret', 'A Twitch exigiu Client Secret. Confira se o aplicativo está configurado como Público.'),
+    'invalid_grant': ('invalid_grant', 'Autorização recusada ou expirada. Use Conectar / trocar conta para autorizar novamente.'),
+    'expired_token': ('expired_token', 'Código de autorização expirado. Use Conectar / trocar conta para gerar outro.'),
+    'access_denied': ('access_denied', 'Autorização negada. Use Conectar / trocar conta se quiser tentar novamente.'),
+    'invalid_scope': ('invalid_scope', 'Permissão OAuth inválida. Autorize novamente a escrita no chat.'),
+    'invalid_request': ('invalid_request', 'Parâmetros da requisição OAuth recusados. Confira o aplicativo e autorize novamente.'),
+    'the message field is required.': ('missing_message', 'A Twitch não recebeu a mensagem obrigatória.'),
+    'the message field in the request\'s body is required.': ('missing_message', 'A Twitch não recebeu a mensagem obrigatória.'),
+    'the message field may not contain an empty string.': ('empty_message', 'A Twitch recusou uma mensagem vazia.'),
+    'cannot set for_source_only if user access token is used.': ('invalid_source_only', 'Parâmetro de Shared Chat incompatível com token de usuário.'),
+}
+
+
+class TwitchRequestError(RuntimeError):
+    def __init__(self, message, *, operation=None, endpoint=None, reason_code='unknown'):
+        self.operation = operation
+        self.endpoint = endpoint
+        self.reason_code = reason_code
+        context = f' Operação: {operation}. Endpoint: {endpoint}.' if operation else ''
+        super().__init__(safe_terminal(message + context))
+
+
+class TwitchError(TwitchRequestError):
+    def __init__(self, status, message, **context):
         self.status = status
         self.message = message
-        super().__init__(f"Twitch HTTP {status}: {safe_terminal(message)}")
+        super().__init__(f"Twitch HTTP {status}: {message}", **context)
+
+
+def http_failure_reason(status, payload):
+    if isinstance(payload, dict):
+        for key in ('message', 'error_description', 'error'):
+            value = payload.get(key)
+            if isinstance(value, str):
+                known = HTTP_REASONS.get(value.strip().lower())
+                if known:
+                    code, description = known
+                    # Os dois códigos controlam o polling já existente.
+                    return code, code if code in {'authorization_pending', 'slow_down'} else description
+    hints = {
+        400: 'Requisição recusada. Motivo remoto não reconhecido; conteúdo omitido por segurança. Confira os dados e a autorização.',
+        401: 'Autorização recusada ou expirada. Use Conectar / trocar conta para autorizar novamente.',
+        403: 'Sem permissão para esta operação. Confira as permissões e as restrições do canal.',
+        429: 'Limite de requisições atingido. Aguarde antes de reiniciar e confira os intervalos.',
+    }
+    message = hints.get(status, 'A Twitch recusou a operação. Confira o status HTTP no diagnóstico.')
+    if status >= 500:
+        message = 'Falha temporária no serviço da Twitch. Aguarde antes de iniciar novamente.'
+    return 'unrecognized_response', message
 
 
 def request_json(url, *, headers=None, form=None, body=None):
     validate_api_url(url)
+    context = request_context(url, form)
     headers = dict(headers or {})
     data = None
     if form is not None:
@@ -147,24 +223,35 @@ def request_json(url, *, headers=None, form=None, body=None):
     except HTTPError as exc:
         with exc:
             if 300 <= exc.code < 400:
-                raise RuntimeError("Redirecionamento HTTP bloqueado. O programa parou.") from None
-            message = "Requisição recusada."
+                raise TwitchRequestError("Redirecionamento HTTP bloqueado. O programa parou.",
+                                         reason_code='redirect_blocked', **context) from None
+            payload = None
             try:
                 payload = read_response(exc)
-                # Só estes códigos são necessários ao fluxo de autorização. Nunca
-                # exiba corpos de erro remotos, que podem conter credenciais.
-                for key in ("message", "error_description", "error"):
-                    candidate = payload.get(key)
-                    if isinstance(candidate, str) and candidate in {"authorization_pending", "slow_down"}:
-                        message = candidate
-                        break
             except (RuntimeError, OSError, HTTPException):
                 pass
-        raise TwitchError(exc.code, message or "Requisição recusada.") from None
-    except (URLError, TimeoutError, OSError, HTTPException):
-        raise RuntimeError(
-            "Falha de conexão. O programa parou; um envio com resposta perdida pode ter chegado ao chat."
-        ) from None
+        code, message = http_failure_reason(exc.code, payload)
+        raise TwitchError(exc.code, message, reason_code=code, **context) from None
+    except RuntimeError as exc:
+        if str(exc) == INVALID_RESPONSE:
+            raise TwitchRequestError(INVALID_RESPONSE, reason_code='invalid_response', **context) from None
+        raise
+    except (URLError, TimeoutError, OSError, HTTPException) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        code, description = 'connection_error', 'Falha de conexão'
+        if isinstance(reason, TimeoutError):
+            code, description = 'timeout', 'Tempo limite da conexão excedido'
+        elif isinstance(reason, ssl.SSLError):
+            code, description = 'tls_error', 'Falha na conexão HTTPS ou na validação do certificado'
+        elif isinstance(reason, socket.gaierror):
+            code, description = 'dns_error', 'Não foi possível resolver o endereço da Twitch'
+        elif isinstance(reason, HTTPException):
+            code, description = 'incomplete_response', 'Resposta HTTP interrompida ou inválida'
+        caution = ('Um envio com resposta perdida pode ter chegado ao chat; confira antes de reiniciar.'
+                   if context['operation'] == 'enviar mensagem' else
+                   'Confira a conexão e tente conectar novamente. Nenhum reenvio automático foi feito.')
+        raise TwitchRequestError(f'{description}. Os envios foram interrompidos. {caution}',
+                                 reason_code=code, **context) from None
 
 
 def parse_channel(value):

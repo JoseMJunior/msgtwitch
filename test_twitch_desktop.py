@@ -1,3 +1,5 @@
+import io
+import json
 import os
 import queue
 import random
@@ -6,11 +8,13 @@ import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import twitch_chat as chat
-from twitch_runtime import Controller, PersistentSession, RunSettings, parse_minutes
+from twitch_runtime import Controller, PersistentSession, RunSettings, parse_minutes, run_cli
 from twitch_storage import CredentialStore, DailyLog, ProjectLock, SettingsStore, _dpapi
 from test_twitch_chat import OfflineTests, token_info
 
@@ -410,6 +414,108 @@ class ControllerTests(TemporaryTests):
         super().setUp()
         self.controller = Controller(self.directory, now=lambda: self.now)
         self.settings = RunSettings('client', 'canal', 'Olá', 60, 900, 10)
+
+    def test_http_failure_records_safe_diagnostic_and_reference_in_notice(self):
+        self.controller._status('Aguardando', 999)
+        url = chat.AUTH + 'token?refresh_token=SYNTHETIC_QUERY_SECRET'
+        error = HTTPError(url, 400, 'SYNTHETIC_REASON', Message(),
+                          io.BytesIO(b'{"message":"Invalid refresh token","extra":"SYNTHETIC_RESPONSE_SECRET"}'))
+        with patch.object(chat.HTTP_CLIENT, 'open', side_effect=error):
+            try:
+                chat.request_json(url, form={'grant_type': 'refresh_token', 'refresh_token': 'SYNTHETIC_FORM_SECRET'})
+            except chat.TwitchError as exc:
+                self.controller._failure(exc)
+        records = self.controller.log.today_records()
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        diagnostic = record['data']['diagnostic']
+        self.assertEqual(record['event'], 'error')
+        self.assertEqual(diagnostic['operation'], 'renovar autorização')
+        self.assertEqual(diagnostic['status'], 400)
+        self.assertEqual(diagnostic['stage'], 'Aguardando')
+        self.assertEqual(diagnostic['reason_code'], 'invalid_refresh_token')
+        self.assertRegex(diagnostic['reference'], r'^[a-f0-9]{12}$')
+        self.assertTrue(any('twitch_chat.py:' in frame and 'request_json' in frame for frame in diagnostic['frames']))
+        text = self.controller.log.path(self.now.date()).read_text(encoding='utf-8')
+        self.assertNotIn('SYNTHETIC_', text)
+        self.assertNotIn(str(self.directory), text)
+        events = list(self.controller.events.queue)
+        notices = [value for kind, value in events if kind == 'notice']
+        self.assertIn(diagnostic['reference'], notices[0])
+        self.assertIn('Conectar / trocar conta', notices[0])
+        self.assertEqual(self.controller.state, 'Erro')
+
+    def test_unexpected_failure_logs_type_and_frames_without_values_or_exception_text(self):
+        private_value = 'SYNTHETIC_ACCESS_TOKEN'
+        try:
+            raise KeyError(private_value)
+        except KeyError as exc:
+            self.controller._failure(exc)
+        record = self.controller.log.today_records()[0]['data']
+        self.assertEqual(record['diagnostic']['exception_type'], 'KeyError')
+        self.assertTrue(record['diagnostic']['frames'])
+        self.assertNotIn(private_value, json.dumps(record))
+        self.assertIn('Falha interna (KeyError)', record['description'])
+
+    def test_cli_also_logs_safe_diagnostic_before_reporting_error(self):
+        with patch('twitch_runtime.ROOT', self.directory), \
+                patch('twitch_chat.main', side_effect=KeyError('SYNTHETIC_SECRET')):
+            with self.assertRaises(RuntimeError) as caught:
+                run_cli()
+        self.assertNotIn('SYNTHETIC_', str(caught.exception))
+        data = DailyLog(self.directory).today_records()[0]['data']
+        self.assertEqual(data['diagnostic']['exception_type'], 'KeyError')
+        self.assertEqual(data['diagnostic']['stage'], 'Terminal')
+        self.assertIn(data['diagnostic']['reference'], str(caught.exception))
+
+    def test_diagnostic_log_failure_still_reports_error_without_restarting(self):
+        with patch.object(self.controller.log, 'record', side_effect=RuntimeError('diário indisponível')):
+            self.controller._failure(chat.TwitchError(400, 'Requisição recusada.'))
+        self.assertTrue(self.controller.log_failed)
+        self.assertEqual(self.controller.state, 'Erro')
+        self.assertTrue(any(kind == 'notice' and 'Referência:' in value
+                            for kind, value in self.controller.events.queue))
+
+    def test_worker_remains_available_after_http_error_without_automatic_retry(self):
+        session = Mock(client_id='client', login='bot', token='SYNTHETIC_ONLY')
+        session.restore.return_value = False
+        session.channel_id.return_value = '123'
+        session.send.side_effect = chat.TwitchError(400, 'Requisição recusada.',
+                                                  operation='enviar mensagem', endpoint='api.twitch.tv/helix/chat/messages')
+        self.controller.session_factory = lambda *args: session
+
+        def await_ready():
+            while True:
+                kind, value = self.controller.events.get(timeout=3)
+                if kind == 'ready':
+                    return
+                self.assertNotEqual(kind, 'closed')
+
+        def simulated_wait(deadline, session=None, **options):
+            if options.get('tick'):
+                options['tick']()
+
+        with patch.dict(os.environ, {'TWITCH_CLIENT_ID': ''}), \
+                patch('socket.socket', side_effect=AssertionError('Rede real proibida')), \
+                patch('twitch_chat.wait_until', side_effect=simulated_wait):
+            self.controller.launch()
+            try:
+                await_ready()
+                self.controller.submit('start', replace(self.settings, count=1))
+                await_ready()
+                session.send.assert_called_once()
+                self.assertTrue(self.controller.thread.is_alive())
+                errors = [r for r in self.controller.log.today_records() if r['event'] == 'error']
+                self.assertEqual(len(errors), 1)
+                self.assertEqual(errors[0]['data']['diagnostic']['status'], 400)
+                session.send.side_effect = None
+                self.controller.submit('start', replace(self.settings, count=1))
+                await_ready()
+                self.assertEqual(session.send.call_count, 2)
+            finally:
+                self.controller.close()
+                self.controller.thread.join(timeout=3)
+        self.assertFalse(self.controller.thread.is_alive())
 
     def test_apply_rejects_channel_change_and_keeps_previous_settings(self):
         self.controller.active = self.settings

@@ -76,6 +76,18 @@ Tempo médio entre mensagens: 3600.00 s
 
 O relógio e o fuso do Windows determinam a data dos arquivos. Mantenha-os corretos. Não altere manualmente o diário enquanto o aplicativo estiver aberto.
 
+### Diagnóstico de falhas
+
+Quando uma operação falha, os envios são interrompidos e a janela continua disponível. A mensagem mostra uma referência de erro para localizar o mesmo evento no diário `twitch-log-AAAA-MM-DD.md`. A janela também exibe os detalhes ao carregar novamente os registros do dia.
+
+Erros HTTP informam o status, a operação (por exemplo, **renovar autorização**, **validar autorização** ou **enviar mensagem**) e o endpoint, sem parâmetros de URL. Motivos conhecidos, como `invalid_refresh_token`, recebem uma explicação e orientação de recuperação. Um HTTP 400 durante a renovação não significa que a mensagem do chat foi recusada: confira a operação no diagnóstico. Se o token de renovação for recusado, use **Conectar / trocar conta** e autorize novamente; os envios só voltam ao iniciar uma nova execução.
+
+O diário inclui a referência, o tipo da exceção, a etapa do agendamento, os códigos reconhecidos e a origem no código (nome do arquivo, linha e função). Falhas de rede distinguem timeout, DNS, HTTPS e resposta interrompida quando essas informações estão disponíveis. Exceções inesperadas mostram apenas o tipo e a origem, sem seu texto potencialmente sensível.
+
+Não são registrados cabeçalhos, tokens, corpos HTTP, variáveis locais ou respostas remotas livres. Motivos não reconhecidos são identificados como tal e têm o conteúdo omitido. Não há tentativa automática de repetir envios ou renovações. Confira o chat antes de reiniciar após uma falha de rede: uma mensagem sem confirmação local pode ter chegado.
+
+O modo de terminal também registra o diagnóstico no diário. As regras de consolidação diária continuam valendo: guarde o evento de erro antes da virada do dia caso precise investigá-lo depois, removendo conta, canal e mensagens antes de compartilhar. Logs antigos que guardaram apenas “Requisição recusada” não permitem recuperar retroativamente o motivo remoto.
+
 ## Modo de terminal
 
 O comando original continua disponível, com entrada de intervalo **em segundos**:

@@ -161,6 +161,26 @@ class WindowTests(unittest.TestCase):
         window._poll()
         self.assertEqual(window.authorization.get(), '')
 
+    def test_error_diagnostic_is_visible_with_stage_reason_and_source(self):
+        window = self.window()
+        record = dict(timestamp=datetime.now().astimezone(), event='error', data={
+            'description': 'Twitch HTTP 400: token recusado. [Referência: abc123def456]',
+            'diagnostic': dict(stage='Aguardando', exception_type='TwitchError',
+                               reason_code='invalid_refresh_token',
+                               frames=['twitch_chat.py:200 (request_json)']),
+        })
+        window.controller.events.put(('log', record))
+        window._poll()
+        text = window.log_text.get('1.0', 'end')
+        for expected in ['abc123def456', 'Etapa: Aguardando', 'invalid_refresh_token', 'twitch_chat.py:200']:
+            self.assertIn(expected, text)
+
+    def test_old_error_log_without_diagnostic_still_displays(self):
+        window = self.window()
+        window._append_log(dict(timestamp=datetime.now().astimezone(), event='error',
+                                data={'description': 'Twitch HTTP 400: Requisição recusada.'}))
+        self.assertIn('Requisição recusada', window.log_text.get('1.0', 'end'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -340,6 +340,13 @@ class TwitchWindow:
         text = f"[{stamp}] {data['description']}\n"
         if record['event'] == 'sent':
             text += f"  {data.get('account', '')} → {data.get('channel', '')}: {data.get('message', '')}\n"
+        elif record['event'] == 'error' and isinstance(data.get('diagnostic'), dict):
+            diagnostic = data['diagnostic']
+            text += f"  Etapa: {diagnostic.get('stage', 'não informada')} | Tipo: {diagnostic.get('exception_type', 'não informado')}\n"
+            if diagnostic.get('reason_code'):
+                text += f"  Motivo: {diagnostic['reason_code']}\n"
+            for frame in diagnostic.get('frames', []):
+                text += f"  Origem: {frame}\n"
         self.log_text.configure(state='normal')
         self.log_text.insert('end', text, record['event'])
         lines = int(self.log_text.index('end-1c').split('.')[0])

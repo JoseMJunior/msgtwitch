@@ -5,11 +5,35 @@ import os
 import queue
 import threading
 import time
+import traceback
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import twitch_chat as chat
 from twitch_storage import CredentialStore, DailyLog, ProjectLock, ROOT, SettingsStore
+
+
+def failure_report(exc, stage=None):
+    """Diagnóstico local sem corpos HTTP, variáveis locais ou texto de exceções inesperadas."""
+    reference = uuid.uuid4().hex[:12]
+    diagnostic = dict(reference=reference, exception_type=type(exc).__name__)
+    if stage:
+        diagnostic['stage'] = stage
+    if isinstance(exc, chat.TwitchRequestError):
+        for key in ('operation', 'endpoint', 'reason_code', 'status'):
+            value = getattr(exc, key, None)
+            if value is not None:
+                diagnostic[key] = value
+    diagnostic['frames'] = [
+        f'{Path(frame.f_code.co_filename).name}:{line} ({frame.f_code.co_name})'
+        for frame, line in traceback.walk_tb(exc.__traceback__)
+    ][-12:]
+    if isinstance(exc, (RuntimeError, ValueError)):
+        message = str(exc)
+    else:
+        message = f'Falha interna ({type(exc).__name__}). Os envios foram interrompidos.'
+    return chat.safe_terminal(f'{message} [Referência: {reference}]'), diagnostic
 
 
 @dataclass(frozen=True)
@@ -125,6 +149,7 @@ class Controller:
         self.thread = None
         self.session = None
         self.active = None
+        self.state = 'Parado'
         self.session_factory = session_factory
         self.config = SettingsStore(self.directory / 'config.json')
         self.credentials = CredentialStore(self.directory / 'twitch-auth.dat')
@@ -152,6 +177,7 @@ class Controller:
         self.stop_event.set()
 
     def _status(self, state, deadline=None):
+        self.state = state
         self.events.put(('state', dict(state=state, deadline=deadline)))
 
     def _record(self, kind, description, **data):
@@ -232,14 +258,12 @@ class Controller:
         self._record('stop', 'Quantidade solicitada concluída.')
 
     def _failure(self, exc):
-        # Exceções externas inesperadas não devem expor corpos remotos ou credenciais.
-        message = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else 'Falha interna. Os envios foram interrompidos.'
-        message = chat.safe_terminal(message)
+        message, diagnostic = failure_report(exc, self.state)
         self._status('Erro')
         self.events.put(('notice', message))
         if not self.log_failed:
             try:
-                self._record('error', message)
+                self._record('error', message, diagnostic=diagnostic)
             except (RuntimeError, OSError):
                 self.log_failed = True
         if self.session and not self.session.token:
@@ -345,4 +369,15 @@ class CliServices:
 
 def run_cli():
     with ProjectLock(ROOT):
-        chat.main(services=CliServices(ROOT))
+        services = CliServices(ROOT)
+        try:
+            chat.main(services=services)
+        except (chat.Cancelled, EOFError):
+            raise
+        except Exception as exc:
+            message, diagnostic = failure_report(exc, 'Terminal')
+            try:
+                services.record('error', message, diagnostic=diagnostic)
+            except (RuntimeError, OSError):
+                message += ' Não foi possível gravar o diagnóstico no diário.'
+            raise RuntimeError(message) from None

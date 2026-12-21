@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import socket
+import ssl
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -431,6 +433,63 @@ class SessionTests(OfflineTests):
 
 
 class TransportTests(OfflineTests):
+    def test_refresh_error_identifies_operation_and_known_cause_without_secrets(self):
+        url = chat.AUTH + 'token?access_token=SYNTHETIC_QUERY_SECRET'
+        raw = json.dumps({'message': 'Invalid refresh token', 'debug': 'SYNTHETIC_RESPONSE_SECRET'}).encode()
+        error = HTTPError(url, 400, 'SYNTHETIC_REASON', Message(), io.BytesIO(raw))
+        with patch.object(chat.HTTP_CLIENT, 'open', side_effect=error) as opener:
+            with self.assertRaises(chat.TwitchError) as caught:
+                chat.request_json(url, form={'grant_type': 'refresh_token', 'refresh_token': 'SYNTHETIC_FORM_SECRET'})
+        failure = caught.exception
+        self.assertEqual(failure.status, 400)
+        self.assertEqual(failure.operation, 'renovar autorização')
+        self.assertEqual(failure.endpoint, 'id.twitch.tv/oauth2/token')
+        self.assertEqual(failure.reason_code, 'invalid_refresh_token')
+        self.assertIn('Conectar / trocar conta', str(failure))
+        self.assertNotIn('SYNTHETIC_', str(failure))
+        opener.assert_called_once()
+
+    def test_other_http_operations_and_recovery_hints(self):
+        cases = [
+            (chat.AUTH + 'device', 400, 'Invalid client id', 'solicitar código de autorização', 'invalid_client'),
+            (chat.AUTH + 'validate', 401, 'Invalid OAuth token', 'validar autorização', 'invalid_access_token'),
+            (chat.API + 'users?login=private_channel', 403, 'unknown', 'localizar canal', 'unrecognized_response'),
+            (chat.API + 'chat/messages', 429, 'unknown', 'enviar mensagem', 'unrecognized_response'),
+            (chat.API + 'chat/messages', 503, 'unknown', 'enviar mensagem', 'unrecognized_response'),
+        ]
+        for url, status, message, operation, code in cases:
+            error = HTTPError(url, status, 'remote', Message(), io.BytesIO(json.dumps({'message': message}).encode()))
+            with self.subTest(status=status, operation=operation), patch.object(chat.HTTP_CLIENT, 'open', side_effect=error):
+                with self.assertRaises(chat.TwitchError) as caught:
+                    chat.request_json(url)
+                self.assertEqual(caught.exception.operation, operation)
+                self.assertEqual(caught.exception.reason_code, code)
+                self.assertNotIn('private_channel', str(caught.exception))
+
+    def test_network_failures_distinguish_cause_without_remote_text(self):
+        cases = [
+            (TimeoutError('SYNTHETIC_SECRET'), 'timeout'),
+            (URLError(socket.gaierror(-2, 'SYNTHETIC_SECRET')), 'dns_error'),
+            (URLError(ssl.SSLCertVerificationError(1, 'SYNTHETIC_SECRET')), 'tls_error'),
+            (IncompleteRead(b'SYNTHETIC_SECRET'), 'incomplete_response'),
+        ]
+        for error, code in cases:
+            with self.subTest(code=code), patch.object(chat.HTTP_CLIENT, 'open', side_effect=error) as opener:
+                with self.assertRaises(chat.TwitchRequestError) as caught:
+                    chat.request_json(chat.API + 'chat/messages', body={'message': 'Olá'})
+                self.assertEqual(caught.exception.reason_code, code)
+                self.assertEqual(caught.exception.operation, 'enviar mensagem')
+                self.assertIn('pode ter chegado', str(caught.exception))
+                self.assertNotIn('SYNTHETIC_', str(caught.exception))
+                opener.assert_called_once()
+
+    def test_malformed_success_response_keeps_operation_context(self):
+        with patch.object(chat.HTTP_CLIENT, 'open', return_value=io.BytesIO(b'not json')):
+            with self.assertRaises(chat.TwitchRequestError) as caught:
+                chat.request_json(chat.AUTH + 'validate')
+        self.assertEqual(caught.exception.reason_code, 'invalid_response')
+        self.assertEqual(caught.exception.operation, 'validar autorização')
+
     def test_redirects_never_make_a_second_request(self):
         for status in [301, 302, 303, 307, 308]:
             for target in ['https://example.invalid/capture', 'http://example.invalid/capture', chat.API + 'other']:
