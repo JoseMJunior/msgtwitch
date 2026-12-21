@@ -14,7 +14,7 @@ py -3 twitch_gui.py
 
 Se o launcher selecionar uma instalação de Python sem Tkinter ou que não abra, escolha explicitamente uma instalação completa, por exemplo `py -3.13 twitch_gui.py`. Também é possível usar `python twitch_gui.py` quando esse comando aponta para sua instalação do Python.
 
-1. Informe o **Client ID** do aplicativo da Twitch e clique em **Conectar / trocar conta**. Na primeira vez, autorize a conta no navegador; o endereço e o código temporário aparecem em uma área separada da janela.
+1. Informe o **Client ID** do aplicativo da Twitch e clique em **Conectar / trocar conta**. O valor fica oculto por padrão; use **Mostrar / Ocultar** para conferir quando precisar. Ao conectar ou começar os envios, ele volta a ficar oculto automaticamente. Na primeira vez, autorize a conta no navegador; o endereço e o código temporário aparecem em uma área separada da janela.
 2. Preencha canal, mensagem, mínimo, acréscimo e **pausa após 3 envios**, além da quantidade de envios. Os tempos são informados **em minutos** e aceitam decimais com vírgula ou ponto. `0` na quantidade significa continuar até você parar; `0` na pausa remove a espera adicional entre os grupos.
 3. Confira a faixa calculada e clique em **Começar**. Não há início automático ao abrir a janela.
 4. Para editar durante a execução, altere mensagem e/ou tempos e clique em **Aplicar mensagem e tempos**. A mensagem vale para o próximo envio ainda não iniciado; mínimo e acréscimo valem para o próximo sorteio, e a pausa vale para o próximo grupo de 3 envios concluído. Uma espera ou pausa já iniciada mantém sua duração original.
@@ -33,8 +33,10 @@ As configurações válidas são salvas em `config.json`, ao lado do programa. A
 
 ## Como os intervalos funcionam
 
-- **Mínimo + acréscimo:** mínimo de `10` minutos e acréscimo de `15` produzem um sorteio entre **10 e 25 minutos**, inclusive antes da primeira mensagem. Cada sorteio é independente e pode repetir valores ou incluir frações de minuto.
-- O mínimo permitido continua sendo **40 segundos** (`0,6667` minuto). O acréscimo pode ser zero. Padrões: mínimo de 1 minuto, acréscimo de 15 minutos e 10 envios.
+- **Mínimo + acréscimo:** mínimo de `10` minutos e acréscimo de `15` produzem um sorteio entre **10 e 25 minutos**, inclusive antes da primeira mensagem. Os segundos continuam variando dentro dessa faixa.
+- **Sem repetir o minuto anterior:** depois de `10 min 32 s`, o próximo intervalo não pode estar entre `10 min 00 s` e antes de `11 min 00 s`. Se sair `11 min 14 s`, o próximo exclui o minuto 11 e pode voltar ao minuto 10. Apenas o minuto do sorteio imediatamente anterior é excluído; a regra continua após as pausas e ao alterar a faixa durante a execução. Começar uma nova execução reinicia esse histórico.
+- O mínimo permitido continua sendo **40 segundos** (`0,6667` minuto). Uma faixa aleatória precisa alcançar pelo menos dois valores diferentes de minutos inteiros; caso contrário, aumente o acréscimo. **Acréscimo zero mantém o modo fixo**, em que a repetição é permitida. Padrões: mínimo de 1 minuto, acréscimo de 15 minutos e 10 envios.
+- Os tempos sorteados aparecem como minutos e segundos, por exemplo `10 min 32 s`, em vez de minutos decimais arredondados. Os cálculos internos preservam as frações de segundo.
 - Após cada **3 mensagens confirmadas**, há uma **pausa configurável**, seguida de um novo sorteio e sua espera. O padrão continua sendo **60 minutos**. Com mínimo de 10, acréscimo de 15 e pausa de 30, o 4º envio acontece entre 40 e 55 minutos após o 3º.
 - A pausa pode ser alterada com o bot rodando. A mudança vale para a próxima pausa ainda não iniciada, sem encurtar ou prolongar a atual. Parar e começar novamente reinicia a contagem do grupo de 3 mensagens.
 - As esperas usam relógio monotônico e são contadas após a conclusão do envio anterior ou da pausa. Atrasos não são compensados com rajadas.

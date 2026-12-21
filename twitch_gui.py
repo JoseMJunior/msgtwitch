@@ -56,6 +56,7 @@ class TwitchWindow:
         self.deadline = None
         self.state = 'Parado'
         self._log_dirty = False
+        self.client_id_visible = False
         self.scale = float(root.tk.call('tk', 'scaling')) / (96 / 72)
         self.family = 'Roboto' if 'Roboto' in font.families(root) else 'Segoe UI'
         self._theme()
@@ -109,6 +110,7 @@ class TwitchWindow:
                        bordercolor=[('focus', COLORS['purple'])])
         self.style.configure('TButton', padding=(self.px(10), self.px(6)), background=COLORS['field'],
                              foreground=COLORS['fg'], focuscolor=COLORS['purple'], borderwidth=1)
+        self.style.configure('Small.TButton', padding=(self.px(5), 0), font=(self.family, 9))
         self.style.map('TButton', background=[('disabled', COLORS['bg']), ('active', '#55596F')],
                        foreground=[('disabled', COLORS['muted'])], bordercolor=[('focus', COLORS['purple'])])
         for name, color in [('Start', COLORS['purple']), ('Stop', COLORS['red'])]:
@@ -146,7 +148,10 @@ class TwitchWindow:
         self.locked = []
         row = 0
         for key, label in [('client_id', 'Client ID do aplicativo'), ('channel', 'Canal de destino')]:
-            ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', pady=(0, self.px(3)))
+            heading = ttk.Frame(form)
+            heading.grid(row=row, column=0, sticky='ew', pady=(0, self.px(3)))
+            heading.columnconfigure(0, weight=1)
+            ttk.Label(heading, text=label).grid(row=0, column=0, sticky='w')
             field = ttk.Frame(form)
             field.grid(row=row + 1, column=0, sticky='ew', pady=(0, self.px(6)))
             field.columnconfigure(0, weight=1)
@@ -155,6 +160,11 @@ class TwitchWindow:
             self.locked.append(entry)
             row += 2
             if key == 'client_id':
+                self.client_id_entry = entry
+                self.client_id_entry.configure(show='•')
+                self.client_id_toggle = ttk.Button(heading, text='Mostrar', style='Small.TButton',
+                                                  command=self._toggle_client_id)
+                self.client_id_toggle.grid(row=0, column=1, sticky='e')
                 self.connect_button = ttk.Button(field, text='Conectar / trocar', command=self.connect)
                 self.connect_button.grid(row=0, column=1, sticky='ew', padx=(self.px(6), 0))
         ttk.Label(form, text='Mensagem (até 500 caracteres)').grid(row=row, column=0, sticky='w', pady=(0, self.px(3)))
@@ -233,6 +243,21 @@ class TwitchWindow:
         (event.widget.tk_focusPrev() if backwards else event.widget.tk_focusNext()).focus_set()
         return 'break'
 
+    def _hide_client_id(self):
+        self.client_id_visible = False
+        self.client_id_entry.configure(show='•')
+        self.client_id_toggle.configure(text='Mostrar')
+
+    def _toggle_client_id(self):
+        if self.busy or self.closing:
+            return
+        if self.client_id_visible:
+            self._hide_client_id()
+        else:
+            self.client_id_visible = True
+            self.client_id_entry.configure(show='')
+            self.client_id_toggle.configure(text='Ocultar')
+
     def _load_settings(self):
         try:
             value = SettingsStore(self.controller.directory / 'config.json').load()
@@ -257,7 +282,7 @@ class TwitchWindow:
             chat.validate_extra(extra, minimum)
             self.range_text.set(f'Espera sorteada: {minimum / 60:g} a {(minimum + extra) / 60:g} min')
         except ValueError:
-            self.range_text.set('Mínimo: 40 s (0,6667 min). Acréscimo: zero ou mais.')
+            self.range_text.set('Revise o mínimo e o acréscimo.')
 
     def _settings(self):
         return RunSettings(self.variables['client_id'].get(), self.variables['channel'].get(),
@@ -267,7 +292,9 @@ class TwitchWindow:
 
     def _set_busy(self, busy):
         self.busy = busy
-        for widget in self.locked + [self.start_button, self.connect_button]:
+        if busy or self.closing:
+            self._hide_client_id()
+        for widget in self.locked + [self.start_button, self.connect_button, self.client_id_toggle]:
             widget.state(['disabled'] if busy or self.closing else ['!disabled'])
         self.stop_button.state(['!disabled'] if busy and not self.closing else ['disabled'])
         self.apply_button.state(['!disabled'] if self.running and not self.closing else ['disabled'])

@@ -416,6 +416,34 @@ def parse_interval_seconds(raw):
     return seconds
 
 
+def draw_interval(minimum, maximum, previous_minute=None):
+    """Sorteia na faixa restante, excluindo o minuto inteiro anterior, sem retentativas."""
+    if previous_minute is None or minimum == maximum:
+        return random.uniform(minimum, maximum)
+    blocked_start = previous_minute * 60
+    blocked_end = (previous_minute + 1) * 60
+    ranges = []
+    if minimum < blocked_start:
+        ranges.append((minimum, min(maximum, math.nextafter(blocked_start, -math.inf))))
+    if maximum >= blocked_end:
+        ranges.append((max(minimum, blocked_end), maximum))
+    if not ranges:
+        raise ValueError('A faixa precisa oferecer outro minuto inteiro. Aumente o acréscimo.')
+    if len(ranges) == 1:
+        return random.uniform(*ranges[0])
+    # Mapear uma única amostra sobre os trechos permitidos mantém a distribuição
+    # proporcional à duração, inclusive quando os limites contêm frações de minuto.
+    left, right = ranges
+    left_width = left[1] - left[0]
+    right_width = right[1] - right[0]
+    if left_width + right_width == 0:
+        return random.choice(ranges)[0]
+    offset = random.uniform(0, left_width + right_width)
+    if offset < left_width:
+        return min(left[1], left[0] + offset)
+    return min(right[1], right[0] + (offset - left_width))
+
+
 def send_repeated(session, channel_id, message, interval, count, *, extra=RANDOM_WINDOW,
                   pause=BATCH_PAUSE, pause_settings=None,
                   stop_event=None, tick=None, settings=None, on_event=None):
@@ -426,6 +454,7 @@ def send_repeated(session, channel_id, message, interval, count, *, extra=RANDOM
     if type(count) is not int or count < 0:
         raise ValueError("A quantidade precisa ser um inteiro maior ou igual a zero.")
     sent = 0
+    previous_minute = None
     def event(kind, description, **data):
         if on_event is not None:
             on_event(kind, description, **data)
@@ -451,9 +480,11 @@ def send_repeated(session, channel_id, message, interval, count, *, extra=RANDOM
                 wait(pause, 'Em pausa')
         if settings is not None:
             message, interval, extra = settings()
-        delay = random.uniform(interval, interval + extra)
-        print(f"Aguardando {delay / 60:.2f} min para o próximo envio.", flush=True)
-        event('wait', f'Espera sorteada: {delay / 60:.2f} min.', seconds=delay)
+        delay = draw_interval(interval, interval + extra, previous_minute)
+        previous_minute = int(delay // 60)
+        delay_text = f'{previous_minute} min {int(delay % 60):02d} s'
+        print(f"Aguardando {delay_text} para o próximo envio.", flush=True)
+        event('wait', f'Espera sorteada: {delay_text}.', seconds=delay)
         wait(delay, 'Aguardando')
         if stop_event is not None and stop_event.is_set():
             raise Cancelled('Operação interrompida.')
@@ -478,6 +509,8 @@ def validate_extra(extra, interval):
         valid = False
     if not valid:
         raise ValueError('O acréscimo precisa ser finito, maior ou igual a zero e produzir um máximo finito.')
+    if interval < interval + extra and int(interval // 60) == int((interval + extra) // 60):
+        raise ValueError('A faixa aleatória precisa incluir pelo menos dois minutos inteiros diferentes. Aumente o acréscimo.')
     return extra
 
 

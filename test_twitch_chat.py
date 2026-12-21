@@ -120,10 +120,9 @@ class SendingTests(OfflineTests):
         session = Mock()
         self.assertEqual(chat.send_repeated(session, '123', 'Olá', 40, 3), 3)
         self.assertEqual(session.send.call_count, 3)
-        self.assertEqual(self.clock.sleeps, [40, 40, 40])
+        self.assertEqual(self.clock.sleeps, [40, 60, 40])
         self.assertEqual(session.ensure_session.call_count, 3)
         self.assertEqual(self.random_delay.call_count, 3)
-        self.random_delay.assert_called_with(40, 940)
 
     def test_interval_starts_after_send_completion_without_catch_up(self):
         session = Mock()
@@ -134,9 +133,9 @@ class SendingTests(OfflineTests):
             self.clock.now += 7
 
         session.send.side_effect = slow_send
-        self.random_delay.side_effect = [40, 50, 60]
-        chat.send_repeated(session, '123', 'Olá', 40, 3)
-        self.assertEqual(starts, [40, 97, 164])
+        with patch('twitch_chat.draw_interval', side_effect=[40, 70, 50]):
+            chat.send_repeated(session, '123', 'Olá', 40, 3)
+        self.assertEqual(starts, [40, 117, 174])
 
     def test_single_send_waits_before_sending_and_never_after(self):
         self.assertEqual(chat.send_repeated(Mock(), '123', 'Olá', 40, 1), 1)
@@ -147,12 +146,13 @@ class SendingTests(OfflineTests):
         starts = []
         session.send.side_effect = lambda *args: starts.append(self.clock.now)
         # Intervalo base de 10 min: sorteios incluem os limites de 10 e 25 min.
-        self.random_delay.side_effect = [840, 1200, 600, 900, 600, 1500, 600]
-        self.assertEqual(chat.send_repeated(session, '123', 'Olá', 600, 7), 7)
+        with patch('twitch_chat.draw_interval', side_effect=[840, 1200, 600, 900, 600, 1500, 600]) as draw:
+            self.assertEqual(chat.send_repeated(session, '123', 'Olá', 600, 7), 7)
         self.assertEqual(starts, [840, 2040, 2640, 7140, 7740, 9240, 13440])
-        self.assertEqual(self.random_delay.call_count, 7)
-        for call in self.random_delay.call_args_list:
-            self.assertEqual(call.args, (600, 1500))
+        self.assertEqual(draw.call_count, 7)
+        self.assertEqual([call.args[2] for call in draw.call_args_list], [None, 14, 20, 10, 15, 10, 25])
+        for call in draw.call_args_list:
+            self.assertEqual(call.args[:2], (600, 1500))
         self.assertEqual(self.output.getvalue().count('Pausa de 1 hora'), 2)
 
     def test_finished_batch_has_no_trailing_pause_or_random_draw(self):
@@ -161,7 +161,8 @@ class SendingTests(OfflineTests):
                 self.clock.now = 0
                 self.random_delay.reset_mock()
                 chat.send_repeated(Mock(), '123', 'Olá', 40, count)
-                self.assertEqual(self.clock.now, count * 40 + (count // 3 - 1) * 3600)
+                total_wait = sum(40 if index % 2 == 0 else 60 for index in range(count))
+                self.assertEqual(self.clock.now, total_wait + (count // 3 - 1) * 3600)
                 self.assertEqual(self.random_delay.call_count, count)
 
     def test_failure_or_cancellation_during_pause_prevents_next_send(self):
@@ -345,9 +346,9 @@ class SessionTests(OfflineTests):
 
         with patch('twitch_chat.request_json', side_effect=response):
             self.assertEqual(chat.send_repeated(session, '123', 'Olá', 7200, 2), 2)
-        self.assertEqual(sends, [7200, 14400])
+        self.assertEqual(sends, [7200, 14460])
         self.assertEqual(len(validations), 4)
-        times = [0] + validations + [14400]
+        times = [0] + validations + [14460]
         self.assertTrue(all(b - a <= 3600 for a, b in zip(times, times[1:])))
         self.assertTrue(all(seconds <= 60 for seconds in self.clock.sleeps))
 

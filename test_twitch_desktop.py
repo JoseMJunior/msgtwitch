@@ -1,5 +1,6 @@
 import os
 import queue
+import random
 import tempfile
 import threading
 import unittest
@@ -211,7 +212,89 @@ class PersistentSessionTests(OfflineTests):
         session.store.delete.assert_not_called()
 
 
+class IntervalDrawingTests(unittest.TestCase):
+    def test_first_draw_uses_full_range(self):
+        with patch('twitch_chat.random.uniform', return_value=632) as draw:
+            self.assertEqual(chat.draw_interval(600, 1500), 632)
+        draw.assert_called_once_with(600, 1500)
+
+    def test_only_the_immediately_previous_minute_is_excluded(self):
+        with patch('twitch_chat.random.uniform', side_effect=lambda lower, upper: lower):
+            previous = None
+            minutes = []
+            for _ in range(5):
+                delay = chat.draw_interval(600, 1500, previous)
+                previous = int(delay // 60)
+                minutes.append(previous)
+        self.assertEqual(minutes, [10, 11, 10, 11, 10])
+
+    def test_many_draws_stay_in_range_and_never_repeat_consecutive_minutes(self):
+        generator = random.Random(2026)
+        for minimum, maximum in [(600, 1500), (632, 702), (40, 940), (659.5, 660.5)]:
+            with self.subTest(minimum=minimum, maximum=maximum), \
+                    patch('twitch_chat.random.uniform', side_effect=generator.uniform):
+                previous = None
+                for _ in range(500):
+                    delay = chat.draw_interval(minimum, maximum, previous)
+                    self.assertGreaterEqual(delay, minimum)
+                    self.assertLessEqual(delay, maximum)
+                    minute = int(delay // 60)
+                    self.assertNotEqual(minute, previous)
+                    previous = minute
+
+    def test_upper_endpoint_can_supply_alternative_minute(self):
+        with patch('twitch_chat.random.uniform', side_effect=lambda lower, upper: upper):
+            self.assertEqual(chat.draw_interval(600, 660, 10), 660)
+            delay = chat.draw_interval(600, 660, 11)
+        self.assertLess(delay, 660)
+        self.assertEqual(int(delay // 60), 10)
+
+    def test_previous_minute_outside_new_range_does_not_restrict_it(self):
+        for previous in [3, 30]:
+            with self.subTest(previous=previous), patch('twitch_chat.random.uniform', return_value=632) as draw:
+                self.assertEqual(chat.draw_interval(600, 1500, previous), 632)
+                draw.assert_called_once_with(600, 1500)
+
+    def test_fixed_mode_still_allows_the_same_minute(self):
+        with patch('twitch_chat.random.uniform', return_value=600):
+            self.assertEqual(chat.draw_interval(600, 600, 10), 600)
+
+    def test_random_range_with_one_minute_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'dois minutos'):
+            chat.validate_extra(20, 600)
+        self.assertEqual(chat.validate_extra(0, 600), 0)
+        self.assertEqual(chat.validate_extra(60, 600), 60)
+
+
 class LiveScheduleTests(OfflineTests):
+    def test_minute_exclusion_continues_across_batch_pause(self):
+        events = []
+        chat.send_repeated(Mock(), 'canal', 'Olá', 600, 4, pause=120,
+                           on_event=lambda kind, description, **data: events.append((kind, data)))
+        self.assertEqual([data['seconds'] for kind, data in events if kind == 'wait'], [600, 660, 600, 660])
+
+    def test_live_range_changes_still_exclude_previous_minute(self):
+        current = ['Olá', 600, 900]
+        session = Mock()
+        events = []
+        session.send.side_effect = lambda *args: current.__setitem__(slice(None), ['Olá', 620, 50])
+        chat.send_repeated(session, 'canal', 'Olá', 600, 3, settings=lambda: tuple(current),
+                           on_event=lambda kind, description, **data: events.append((kind, data)))
+        self.assertEqual([data['seconds'] for kind, data in events if kind == 'wait'], [600, 660, 620])
+
+    def test_logs_show_minutes_and_seconds_without_decimal_rounding(self):
+        self.random_delay.side_effect = [632, 674]
+        descriptions = []
+        chat.send_repeated(Mock(), 'canal', 'Olá', 600, 2,
+                           on_event=lambda kind, description, **data: descriptions.append(description) if kind == 'wait' else None)
+        self.assertEqual(descriptions, ['Espera sorteada: 10 min 32 s.', 'Espera sorteada: 11 min 14 s.'])
+
+    def test_invalid_narrow_random_range_never_sends(self):
+        session = Mock()
+        with self.assertRaisesRegex(ValueError, 'dois minutos'):
+            chat.send_repeated(session, 'canal', 'Olá', 600, 2, extra=20)
+        session.send.assert_not_called()
+
     def test_configurable_pause_repeats_between_groups(self):
         session = Mock()
         sends = []
