@@ -70,6 +70,7 @@ class OfflineTests(unittest.TestCase):
         browser_patch = patch('twitch_chat.webbrowser.open')
         self.browser = browser_patch.start()
         self.addCleanup(browser_patch.stop)
+        self.random_delay = self.patched('twitch_chat.random.uniform', side_effect=lambda lower, upper: lower)
 
     def patched(self, *args, **kwargs):
         context = patch(*args, **kwargs)
@@ -119,8 +120,10 @@ class SendingTests(OfflineTests):
         session = Mock()
         self.assertEqual(chat.send_repeated(session, '123', 'Olá', 40, 3), 3)
         self.assertEqual(session.send.call_count, 3)
-        self.assertEqual(self.clock.sleeps, [40, 40])
-        self.assertEqual(session.ensure_session.call_count, 2)
+        self.assertEqual(self.clock.sleeps, [40, 40, 40])
+        self.assertEqual(session.ensure_session.call_count, 3)
+        self.assertEqual(self.random_delay.call_count, 3)
+        self.random_delay.assert_called_with(40, 940)
 
     def test_interval_starts_after_send_completion_without_catch_up(self):
         session = Mock()
@@ -131,12 +134,53 @@ class SendingTests(OfflineTests):
             self.clock.now += 7
 
         session.send.side_effect = slow_send
+        self.random_delay.side_effect = [40, 50, 60]
         chat.send_repeated(session, '123', 'Olá', 40, 3)
-        self.assertEqual(starts, [0, 47, 94])
+        self.assertEqual(starts, [40, 97, 164])
 
-    def test_single_send_does_not_wait(self):
+    def test_single_send_waits_before_sending_and_never_after(self):
         self.assertEqual(chat.send_repeated(Mock(), '123', 'Olá', 40, 1), 1)
-        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(self.clock.sleeps, [40])
+
+    def test_random_intervals_and_repeated_hourly_pauses(self):
+        session = Mock()
+        starts = []
+        session.send.side_effect = lambda *args: starts.append(self.clock.now)
+        # Intervalo base de 10 min: sorteios incluem os limites de 10 e 25 min.
+        self.random_delay.side_effect = [840, 1200, 600, 900, 600, 1500, 600]
+        self.assertEqual(chat.send_repeated(session, '123', 'Olá', 600, 7), 7)
+        self.assertEqual(starts, [840, 2040, 2640, 7140, 7740, 9240, 13440])
+        self.assertEqual(self.random_delay.call_count, 7)
+        for call in self.random_delay.call_args_list:
+            self.assertEqual(call.args, (600, 1500))
+        self.assertEqual(self.output.getvalue().count('Pausa de 1 hora'), 2)
+
+    def test_finished_batch_has_no_trailing_pause_or_random_draw(self):
+        for count in [3, 6]:
+            with self.subTest(count=count):
+                self.clock.now = 0
+                self.random_delay.reset_mock()
+                chat.send_repeated(Mock(), '123', 'Olá', 40, count)
+                self.assertEqual(self.clock.now, count * 40 + (count // 3 - 1) * 3600)
+                self.assertEqual(self.random_delay.call_count, count)
+
+    def test_failure_or_cancellation_during_pause_prevents_next_send(self):
+        for failure in [RuntimeError('revogada'), KeyboardInterrupt()]:
+            with self.subTest(failure=type(failure).__name__):
+                session = Mock()
+                self.random_delay.reset_mock()
+                session.ensure_session.side_effect = [None, None, None, failure]
+                with self.assertRaises(type(failure)):
+                    chat.send_repeated(session, '123', 'Olá', 40, 0)
+                self.assertEqual(session.send.call_count, 3)
+                self.assertEqual(self.random_delay.call_count, 3)
+
+    def test_cancellation_during_first_interval_never_sends(self):
+        session = Mock()
+        session.ensure_session.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            chat.send_repeated(session, '123', 'Olá', 40, 0)
+        session.send.assert_not_called()
 
     def test_invalid_arguments_never_send(self):
         cases = [('Olá', 39, 1), ('Olá', float('nan'), 1), ('Olá', float('inf'), 1),
@@ -189,14 +233,14 @@ class SendingTests(OfflineTests):
                 with self.assertRaises(type(failure)):
                     chat.send_repeated(session, '123', 'Olá', 40, 0)
                 self.assertEqual(session.send.call_count, 2)
-                self.assertEqual(session.ensure_session.call_count, 1)
+                self.assertEqual(session.ensure_session.call_count, 2)
 
     def test_session_failure_during_wait_prevents_next_send(self):
         session = Mock()
         session.ensure_session.side_effect = RuntimeError('revogada')
         with self.assertRaises(RuntimeError):
             chat.send_repeated(session, '123', 'Olá', 7200, 2)
-        session.send.assert_called_once()
+        session.send.assert_not_called()
         self.assertEqual(self.clock.sleeps, [60])
 
     def test_huge_finite_interval_uses_bounded_wait(self):
@@ -205,7 +249,7 @@ class SendingTests(OfflineTests):
         with self.assertRaises(KeyboardInterrupt):
             chat.send_repeated(session, '123', 'Olá', 1e290, 2)
         self.assertEqual(self.clock.sleeps, [60])
-        session.send.assert_called_once()
+        session.send.assert_not_called()
 
     def test_malformed_send_responses_stop(self):
         session = authorized_session()
@@ -301,19 +345,18 @@ class SessionTests(OfflineTests):
 
         with patch('twitch_chat.request_json', side_effect=response):
             self.assertEqual(chat.send_repeated(session, '123', 'Olá', 7200, 2), 2)
-        self.assertEqual(sends, [0, 7200])
-        self.assertEqual(len(validations), 2)
-        times = [0] + validations + [7200]
+        self.assertEqual(sends, [7200, 14400])
+        self.assertEqual(len(validations), 4)
+        times = [0] + validations + [14400]
         self.assertTrue(all(b - a <= 3600 for a, b in zip(times, times[1:])))
         self.assertTrue(all(seconds <= 60 for seconds in self.clock.sleeps))
 
     def test_revocation_during_long_wait_prevents_next_send(self):
         session = authorized_session()
-        with patch('twitch_chat.request_json', side_effect=[
-            {'data': [{'is_sent': True}]}, chat.TwitchError(401, 'revogada'),
-        ]) as request, self.assertRaises(chat.TwitchError):
+        with patch('twitch_chat.request_json', side_effect=chat.TwitchError(401, 'revogada')) as request, \
+                self.assertRaises(chat.TwitchError):
             chat.send_repeated(session, '123', 'Olá', 7200, 2)
-        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_count, 1)
         self.assertLessEqual(self.clock.now, 3600)
         self.assertIsNone(session.token)
 
@@ -332,8 +375,9 @@ class SessionTests(OfflineTests):
 
         with patch('twitch_chat.request_json', side_effect=response):
             self.assertEqual(chat.send_repeated(session, '123', 'Olá', 7200, 2), 2)
-        self.assertEqual(refreshes, [(3540, 'SYNTHETIC_REFRESH_TOKEN'), (7080, 'rotated_1')])
-        self.assertEqual(session.refresh_token, 'rotated_2')
+        self.assertEqual(refreshes, [(3540, 'SYNTHETIC_REFRESH_TOKEN'), (7080, 'rotated_1'),
+                                    (10620, 'rotated_2'), (14160, 'rotated_3')])
+        self.assertEqual(session.refresh_token, 'rotated_4')
 
     def test_channel_response_schema(self):
         session = authorized_session()
@@ -456,6 +500,7 @@ class TransportTests(OfflineTests):
         failures = [URLError('SYNTHETIC_ACCESS_TOKEN'), TimeoutError(), IncompleteRead(b'partial'),
                     HTTPError(chat.API + 'chat/messages', 429, 'limit', Message(), io.BytesIO(b'{}'))]
         for failure in failures:
+            self.clock.sleeps.clear()
             with self.subTest(failure=type(failure).__name__), patch.object(chat.HTTP_CLIENT, 'open', side_effect=failure) as opener:
                 session = authorized_session()
                 with self.assertRaises(RuntimeError) as caught:
@@ -463,7 +508,7 @@ class TransportTests(OfflineTests):
                 opener.assert_called_once()
                 self.assertIsNone(session.token)
                 self.assertNotIn('SYNTHETIC_ACCESS_TOKEN', str(caught.exception))
-        self.assertEqual(self.clock.sleeps, [])
+                self.assertEqual(self.clock.sleeps, [40])
 
 
 class MainTests(OfflineTests):
@@ -492,7 +537,8 @@ class MainTests(OfflineTests):
             self.session.send.assert_not_called()
             if len(calls) == 5:
                 text = self.output.getvalue()
-                for expected in ['Conta: me', 'tealzlol', 'Mensagem: Olá', 'Intervalo: 60 s', 'Envios: 10', 'Shared Chat']:
+                for expected in ['Conta: me', 'tealzlol', 'Mensagem: Olá', 'Intervalo aleatório: 60 a 960 s',
+                                 'O primeiro envio também aguarda', 'pausa de 1 hora', 'Envios: 10', 'Shared Chat']:
                     self.assertIn(expected, text)
                 self.session.login_browser.assert_called_once()
                 self.session.channel_id.assert_called_once_with('tealzlol')

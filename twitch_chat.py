@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import random
 import re
 import sys
 import time
@@ -19,6 +20,9 @@ API = "https://api.twitch.tv/helix/"
 SCOPE = "user:write:chat"
 CONFIG_PATH = Path(__file__).resolve().with_name("config.json")
 MIN_INTERVAL = 40
+RANDOM_WINDOW = 15 * 60
+BATCH_SIZE = 3
+BATCH_PAUSE = 60 * 60
 MAX_WAIT_SLICE = 60
 MAX_RESPONSE_BYTES = 65536
 INVALID_RESPONSE = "Resposta inválida da Twitch. O programa parou."
@@ -405,14 +409,17 @@ def send_repeated(session, channel_id, message, interval, count):
         raise ValueError("A quantidade precisa ser um inteiro maior ou igual a zero.")
     sent = 0
     while count == 0 or sent < count:
+        if sent and sent % BATCH_SIZE == 0:
+            print("Pausa de 1 hora após 3 envios.", flush=True)
+            wait_until(time.monotonic() + BATCH_PAUSE, session)
+        delay = random.uniform(interval, interval + RANDOM_WINDOW)
+        print(f"Aguardando {delay / 60:.2f} min para o próximo envio.", flush=True)
+        wait_until(time.monotonic() + delay, session)
         if sent == 100:
             print("Aviso: o próximo envio ultrapassará 100 mensagens nesta execução. Continuando.", flush=True)
         session.send(channel_id, message)
         sent += 1
         print(f"[{time.strftime('%H:%M:%S')}] Mensagem enviada ({sent}).", flush=True)
-        if count and sent >= count:
-            break
-        wait_until(time.monotonic() + interval, session)
     return sent
 
 
@@ -446,7 +453,7 @@ def main():
     print("Twitch — envio programado de mensagens\n")
     channel = ask("Link da live ou nome do canal", parse_channel)
     message = ask("Mensagem", validate_message)
-    interval = ask("Intervalo em segundos (mínimo 40; aceita decimais, como 40,5)", parse_interval_seconds, 60)
+    interval = ask("Intervalo mínimo em segundos (mínimo 40; 600 = 10 min; aceita decimais, como 40,5)", parse_interval_seconds, 60)
     count = ask("Quantidade de envios (0 = até você parar)", integer_at_least(0), 10)
     client_id = load_client_id()
     should_save_client_id = not client_id
@@ -459,14 +466,17 @@ def main():
         save_client_id(client_id)
     channel_id = session.channel_id(channel)
     print(f"\nConta: {safe_terminal(session.login)}\nCanal: https://www.twitch.tv/{channel}")
-    print(f"Mensagem: {message}\nIntervalo: {interval:g} s | Envios: {count or 'sem limite'}")
+    print(f"Mensagem: {message}\nIntervalo aleatório: {interval:g} a {interval + RANDOM_WINDOW:g} s "
+          f"({interval / 60:g} a {(interval + RANDOM_WINDOW) / 60:g} min) | Envios: {count or 'sem limite'}")
+    print("O primeiro envio também aguarda um intervalo sorteado.")
+    print("Após cada 3 envios: pausa de 1 hora e, depois, um novo intervalo sorteado.")
     print("Aviso Shared Chat: a Twitch pode distribuir a mensagem a todos os canais da sessão compartilhada.")
     if count == 0 or count > 100:
         print("Aviso: esta execução poderá ultrapassar 100 mensagens. Não haverá parada automática por volume.")
     if input("Confirmar o início dos envios? [s/N]: ").strip().lower() != "s":
         print("Envios cancelados. Nenhuma mensagem foi enviada.")
         return
-    print("Iniciando agora. Para interromper, pressione Ctrl+C.\n")
+    print("Agendamento iniciado. Para interromper, pressione Ctrl+C.\n")
     send_repeated(session, channel_id, message, interval, count)
     print("Envios concluídos.")
 

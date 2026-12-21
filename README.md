@@ -24,14 +24,18 @@ Exemplo do que preencher:
 ```text
 Link da live ou nome do canal: https://www.twitch.tv/{canal}
 Mensagem: Olá, pessoal!
-Intervalo em segundos (mínimo 40; aceita decimais, como 40,5) [60]: 120
+Intervalo mínimo em segundos (mínimo 40; 600 = 10 min; aceita decimais, como 40,5) [60]: 600
 Quantidade de envios (0 = até você parar) [10]: 5
 Client ID: cole aqui o Client ID do seu aplicativo
 ```
 
 O navegador abre a autorização da Twitch. Entre com a conta que deve enviar as mensagens e autorize a permissão de escrita no chat. Se o navegador não abrir, acesse o endereço mostrado no terminal e informe o código, se necessário.
 
-**Nenhuma mensagem é enviada antes da confirmação final.** Após autorizar e localizar o canal, confira o resumo com a conta, canal, mensagem, intervalo, quantidade e aviso de Shared Chat. Digite `s` para começar; Enter, `n` ou qualquer outra resposta cancela. O primeiro envio é imediato após essa confirmação; os próximos ocorrem após o intervalo escolhido, contado a partir da conclusão do envio anterior. Atrasos não são compensados com rajadas. No exemplo, serão cinco envios, separados por dois minutos.
+**Nenhuma mensagem é enviada antes da confirmação final.** Após autorizar e localizar o canal, confira o resumo com a conta, canal, mensagem, faixa de intervalos, pausa, quantidade e aviso de Shared Chat. Digite `s` para começar; Enter, `n` ou qualquer outra resposta cancela.
+
+O intervalo informado é o **mínimo**. O bot acrescenta 15 minutos para definir o máximo e sorteia um novo tempo dentro dessa faixa antes de cada envio, **inclusive o primeiro**. No exemplo, `600` segundos equivalem a 10 minutos, então cada espera será sorteada entre **10 e 25 minutos**, podendo incluir frações de minuto. Os sorteios são independentes e podem repetir um valor.
+
+Após cada grupo de **3 mensagens enviadas**, o bot faz uma **pausa de 1 hora sem enviar mensagens**. Ao terminar a pausa, sorteia e aguarda o próximo intervalo antes de enviar novamente. Com o mínimo de 10 minutos, o 4º envio acontece entre **1h10 e 1h25 após o 3º**; a mesma regra vale entre o 6º e o 7º, o 9º e o 10º, e assim por diante. O intervalo é contado a partir da conclusão do envio anterior; depois de uma pausa, a partir do fim dela. Atrasos não são compensados com rajadas. Ao atingir a quantidade solicitada, o programa termina sem aguardar outra pausa ou intervalo.
 
 Use `0` na quantidade para continuar até pressionar **Ctrl+C**. Não há teto de quantidade. Há aviso inicial para quantidade maior que 100 ou contínua e um aviso adicional, uma única vez, antes da 101ª mensagem; esses avisos **não interrompem** a execução. O computador precisa permanecer ligado, com o programa em execução e acesso à internet.
 
@@ -48,7 +52,8 @@ Os tokens ficam somente na memória. Cada execução pede uma nova autorização
 
 ## Comportamento do chat
 
-- O intervalo é informado **em segundos**, com padrão de 60 e mínimo de **40 segundos**. Aceita decimais com vírgula ou ponto: `40`, `40,5` ou `120`. Valores não finitos e menores que 40 são recusados.
+- O intervalo mínimo é informado **em segundos**, com padrão de 60 e mínimo de **40 segundos**. Aceita decimais com vírgula ou ponto: `40`, `40,5` ou `600`. Valores não finitos e menores que 40 são recusados. Cada espera varia entre esse mínimo e o mínimo + 900 segundos (15 minutos).
+- Há uma pausa adicional de **1 hora a cada 3 envios**, seguida de um novo intervalo sorteado. O terminal mostra quando a pausa começa e o tempo sorteado para cada envio. A sessão continua sendo verificada e renovada durante as esperas e pausas.
 - A mensagem pode ter até 500 caracteres, em uma linha, sem caracteres de controle de terminal. Emojis são aceitos.
 - O mínimo de 40 segundos vale por execução. Várias janelas e mensagens manuais somam tráfego na conta. O modo lento pode exigir intervalo maior; os limites locais não garantem que a Twitch ou a moderação aceitem os envios.
 - As regras e a moderação do canal continuam valendo. O script interrompe os envios quando a Twitch recusa uma mensagem, inclusive por modo lento, restrição a seguidores/inscritos, timeout ou banimento. Use uma frequência aceita pelo canal.
@@ -89,4 +94,4 @@ Confira todos os nomes e o conteúdo preparado, sem compartilhar saídas com pos
 py -m unittest -v
 ```
 
-Os testes usam relógio e respostas simulados, bloqueiam conexões de rede e não fazem login nem enviam mensagens reais. Cobrem confirmação, limites, avisos de volume, cancelamento, redirecionamentos, renovação e revogação, esperas longas, respostas malformadas e proteção de credenciais na saída e na configuração.
+Os testes usam relógio, sorteios e respostas simulados, bloqueiam conexões de rede e não fazem login nem enviam mensagens reais. Cobrem intervalos aleatórios desde o primeiro envio, pausas recorrentes a cada 3 mensagens, término sem espera extra, confirmação, limites, avisos de volume, cancelamento, redirecionamentos, renovação e revogação, esperas longas, respostas malformadas e proteção de credenciais na saída e na configuração.
