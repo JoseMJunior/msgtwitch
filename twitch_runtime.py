@@ -122,9 +122,9 @@ class PersistentSession(chat.TwitchSession):
                 self.store.delete()
             raise
 
-    def ensure_session(self):
+    def ensure_session(self, *, force_refresh=False):
         try:
-            return super().ensure_session()
+            return super().ensure_session(force_refresh=force_refresh)
         except chat.TwitchError as exc:
             if exc.status in {400, 401}:
                 self.store.delete()
@@ -243,6 +243,12 @@ class Controller:
         self.active = settings.validated()
         self.config.save(self.active.as_config())
         session = self._connect(self.active.client_id)
+        self._status('Verificando renovação')
+        # Device Code também autoriza clientes confidenciais, mas a renovação
+        # deles exige segredo. Detectar isso antes de agendar qualquer envio.
+        session.ensure_session(force_refresh=True)
+        self._tick()
+        self._record('connection', 'Renovação da autorização verificada antes dos envios.')
         channel_id = session.channel_id(self.active.channel)
         self._record('start', 'Envios iniciados. Shared Chat pode distribuir mensagens a outros canais.',
                      channel=self.active.channel, account=session.login)
@@ -356,6 +362,8 @@ class CliServices:
 
     def run(self, session, channel, channel_id, message, interval, count):
         self.channel = channel
+        session.ensure_session(force_refresh=True)
+        self.record('connection', 'Renovação da autorização verificada antes dos envios.')
         self.record('start', 'Envios iniciados pelo terminal.', channel=channel)
         try:
             chat.send_repeated(session, channel_id, message, interval, count,

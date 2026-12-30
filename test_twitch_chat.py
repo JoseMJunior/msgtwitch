@@ -334,6 +334,20 @@ class SessionTests(OfflineTests):
         self.assertIsNone(session.token)
         self.assertIsNone(session.refresh_token)
 
+    def test_force_refresh_checks_renewal_even_when_access_token_is_valid(self):
+        session = authorized_session()
+        with patch('twitch_chat.request_json', side_effect=[
+            {'access_token': 'new_access', 'refresh_token': 'new_refresh', 'expires_in': 3600},
+            token_info(expires_in=3600),
+        ]) as request:
+            session.ensure_session(force_refresh=True)
+        self.assertEqual(request.call_count, 2)
+        form = request.call_args_list[0].kwargs['form']
+        self.assertEqual(form['grant_type'], 'refresh_token')
+        self.assertNotIn('client_secret', form)
+        self.assertEqual(session.token, 'new_access')
+        self.assertEqual(session.refresh_token, 'new_refresh')
+
     def test_long_wait_validates_within_each_hour(self):
         session = authorized_session()
         validations = []

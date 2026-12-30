@@ -155,7 +155,7 @@ HTTP_REASONS = {
     'invalid client': ('invalid_client', 'Aplicativo OAuth inválido. Confira o Client ID e o tipo Público no console da Twitch.'),
     'invalid client id': ('invalid_client', 'Client ID inválido. Confira o aplicativo no console da Twitch.'),
     'invalid client secret': ('invalid_client_secret', 'Configuração OAuth recusada. Este programa requer um aplicativo do tipo Público.'),
-    'missing client secret': ('missing_client_secret', 'A Twitch exigiu Client Secret. Confira se o aplicativo está configurado como Público.'),
+    'missing client secret': ('missing_client_secret', 'A renovação exige Client Secret. Configure o aplicativo deste Client ID como Público em dev.twitch.tv/console/apps (ou crie outro Público), depois use Conectar / trocar conta.'),
     'invalid_grant': ('invalid_grant', 'Autorização recusada ou expirada. Use Conectar / trocar conta para autorizar novamente.'),
     'expired_token': ('expired_token', 'Código de autorização expirado. Use Conectar / trocar conta para gerar outro.'),
     'access_denied': ('access_denied', 'Autorização negada. Use Conectar / trocar conta se quiser tentar novamente.'),
@@ -412,11 +412,11 @@ class TwitchSession:
             return
         raise RuntimeError("O código de autorização expirou. Execute o programa novamente.")
 
-    def ensure_session(self):
+    def ensure_session(self, *, force_refresh=False):
         try:
             if not self.token or not self.refresh_token:
                 raise RuntimeError("Sessão não autorizada. Execute o programa novamente.")
-            if time.monotonic() >= self.expires_at - 60:
+            if force_refresh or time.monotonic() >= self.expires_at - 60:
                 tokens = request_json(AUTH + "token", form={
                     "client_id": self.client_id,
                     "refresh_token": self.refresh_token,

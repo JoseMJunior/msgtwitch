@@ -51,6 +51,21 @@ Ao abrir, o aplicativo tenta restaurar e validar a autorização, sem começar o
 
 Não é uma autorização permanente: tokens podem expirar e o usuário pode revogar o acesso. A Twitch informa que refresh tokens de clientes públicos expiram após 30 dias de sua geração; as renovações podem fornecer outro refresh token. Consulte [renovação de tokens](https://dev.twitch.tv/docs/authentication/refresh-tokens/) e [validação obrigatória](https://dev.twitch.tv/docs/authentication/validate-tokens/).
 
+Antes de cada execução de envios, o programa testa uma renovação e salva os tokens atualizados com a mesma proteção do Windows. Se a renovação falhar, nenhum envio é agendado. Essa verificação local antecipa incompatibilidades de configuração; não garante que uma autorização não possa ser revogada depois. Não há nova tentativa automática em falhas de rede.
+
+### Erro `missing_client_secret` na renovação
+
+O fluxo Device Code admite aplicativos Públicos e Confidenciais. Por isso, conseguir autorizar e enviar inicialmente não garante que a renovação sem segredo será aceita. Este programa usa a configuração **Público**, que dispensa Client Secret, conforme a [documentação de Device Code](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow).
+
+Se a Twitch exigir Client Secret:
+
+1. Abra o [console de aplicativos da Twitch](https://dev.twitch.tv/console/apps) e gerencie o aplicativo correspondente ao Client ID usado no bot.
+2. Confira o **Tipo de cliente / Client Type**: deve ser **Public / Público**. A categoria **Chat Bot** não define o tipo de cliente. Se o console não permitir mudar o tipo, registre um novo aplicativo Público.
+3. Salve a configuração e confira o Client ID no bot. Se criou outro aplicativo, substitua o ID antigo.
+4. Clique em **Conectar / trocar conta** e autorize novamente. Depois inicie os envios; a renovação será verificada antes do primeiro agendamento.
+
+Somente clicar em Conectar novamente, mantendo a configuração incompatível, não resolve a exigência de segredo. O programa não solicita Client Secret. Se o aplicativo já estiver Público e a falha persistir após uma nova autorização, confira se o Client ID do bot corresponde exatamente ao aplicativo consultado; compartilhe apenas o diagnóstico sem credenciais para continuar a investigação.
+
 **Conectar / trocar conta** inicia uma nova autorização no navegador. Para revogar o acesso na Twitch, use [Conexões da Twitch](https://www.twitch.tv/settings/connections), na seção de outras conexões. Não basta apagar um arquivo para revogar o acesso remoto.
 
 ## Log diário em Markdown

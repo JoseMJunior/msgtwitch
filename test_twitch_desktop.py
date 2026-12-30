@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import twitch_chat as chat
-from twitch_runtime import Controller, PersistentSession, RunSettings, parse_minutes, run_cli
+from twitch_runtime import CliServices, Controller, PersistentSession, RunSettings, parse_minutes, run_cli
 from twitch_storage import CredentialStore, DailyLog, ProjectLock, SettingsStore, _dpapi
 from test_twitch_chat import OfflineTests, token_info
 
@@ -215,6 +215,40 @@ class PersistentSessionTests(OfflineTests):
         self.assertEqual(session.store.save.call_args.args[0]['refresh_token'], 'NEW_REFRESH')
         session.store.delete.assert_not_called()
 
+    def test_early_refresh_persists_rotation_before_validating(self):
+        session = self.session()
+        with patch('twitch_chat.request_json', return_value=token_info()):
+            session.restore()
+        with patch('twitch_chat.request_json', side_effect=[
+            dict(access_token='NEW_ACCESS', refresh_token='NEW_REFRESH', expires_in=3600),
+            RuntimeError('Falha de conexão'),
+        ]) as request:
+            with self.assertRaises(RuntimeError):
+                session.ensure_session(force_refresh=True)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(session.store.save.call_args.args[0]['refresh_token'], 'NEW_REFRESH')
+        session.store.delete.assert_not_called()
+        session.log.assert_called()
+
+    def test_missing_secret_during_early_refresh_has_guidance_and_no_retry(self):
+        session = self.session()
+        with patch('twitch_chat.request_json', return_value=token_info()):
+            session.restore()
+        error = HTTPError(chat.AUTH + 'token', 400, 'error', Message(),
+                          io.BytesIO(b'{"message":"missing client secret"}'))
+        with patch.object(chat.HTTP_CLIENT, 'open', side_effect=error) as opener:
+            with self.assertRaises(chat.TwitchError) as caught:
+                session.ensure_session(force_refresh=True)
+        self.assertEqual(caught.exception.reason_code, 'missing_client_secret')
+        self.assertEqual(caught.exception.operation, 'renovar autorização')
+        self.assertIn('Público', str(caught.exception))
+        self.assertIn('Conectar / trocar conta', str(caught.exception))
+        opener.assert_called_once()
+        session.store.delete.assert_called_once()
+        self.assertIsNone(session.token)
+        self.assertIsNone(session.refresh_token)
+        self.assertNotIn('SYNTHETIC_', str(caught.exception))
+
 
 class IntervalDrawingTests(unittest.TestCase):
     def test_first_draw_uses_full_range(self):
@@ -414,6 +448,31 @@ class ControllerTests(TemporaryTests):
         super().setUp()
         self.controller = Controller(self.directory, now=lambda: self.now)
         self.settings = RunSettings('client', 'canal', 'Olá', 60, 900, 10)
+
+    def test_incompatible_refresh_stops_before_channel_lookup_and_scheduling(self):
+        session = Mock()
+        session.ensure_session.side_effect = chat.TwitchError(400, 'missing client secret')
+        with patch.object(self.controller, '_connect', return_value=session), \
+                patch('twitch_chat.send_repeated') as repeat:
+            with self.assertRaises(chat.TwitchError):
+                self.controller._run(self.settings)
+        session.ensure_session.assert_called_once_with(force_refresh=True)
+        session.channel_id.assert_not_called()
+        session.send.assert_not_called()
+        repeat.assert_not_called()
+        self.assertEqual(self.controller.state, 'Verificando renovação')
+        self.assertFalse(any(record['event'] == 'start' for record in self.controller.log.today_records()))
+
+    def test_cli_does_not_schedule_when_early_refresh_fails(self):
+        services = CliServices(self.directory)
+        session = Mock()
+        session.ensure_session.side_effect = chat.TwitchError(400, 'missing client secret')
+        with patch('twitch_chat.send_repeated') as repeat:
+            with self.assertRaises(chat.TwitchError):
+                services.run(session, 'canal', '123', 'Olá', 60, 1)
+        session.ensure_session.assert_called_once_with(force_refresh=True)
+        repeat.assert_not_called()
+        session.send.assert_not_called()
 
     def test_http_failure_records_safe_diagnostic_and_reference_in_notice(self):
         self.controller._status('Aguardando', 999)
